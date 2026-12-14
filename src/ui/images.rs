@@ -1,0 +1,269 @@
+use super::*;
+use crate::artifacts::{ImageFile, PendingImage};
+
+pub(super) enum ImageSource {
+    Picker,
+    File(PathBuf),
+    Clipboard(Vec<u8>),
+}
+
+impl Desktop {
+    pub(super) fn attach_image(
+        &mut self,
+        source: ImageSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.importing.is_some() {
+            return;
+        }
+        let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
+            self.error = Some("Image attachments need local workspace storage.".into());
+            cx.notify();
+            return;
+        };
+        let chat_id = self.active;
+        self.importing = Some(chat_id);
+        cx.notify();
+        let paths = matches!(source, ImageSource::Picker).then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Attach image".into()),
+            })
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let source = match paths {
+                Some(paths) => match paths.await {
+                    Ok(Ok(Some(paths))) => Ok(paths.into_iter().next().map(ImageSource::File)),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    _ => Ok(None),
+                },
+                None => Ok(Some(source)),
+            };
+            let result = match source {
+                Ok(Some(source)) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let file = match source {
+                                ImageSource::File(path) => store.import(&path),
+                                ImageSource::Clipboard(bytes) => store.import_clipboard(bytes),
+                                ImageSource::Picker => {
+                                    unreachable!("picker resolved before import")
+                                }
+                            };
+                            file.map(|file| Some(PendingImage::new(store, file)))
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.importing = None;
+                let chat = &mut view.chats[chat_id];
+                match result {
+                    Ok(Some(image)) => {
+                        chat.attachment = Some(image.keep());
+                        chat.artifact_notice = None;
+                        view.save(cx);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        chat.artifact_notice = Some(format!("Could not attach the image. {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_image(&mut self, image: ImageFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
+            return;
+        };
+        let chat_id = self.active;
+        let project = self.chats[chat_id].project.clone();
+        let directory = project
+            .clone()
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| ".".into());
+        let choice = cx.prompt_for_new_path(&directory, Some(&image.name));
+        self.exporting = true;
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match choice.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            store
+                                .export(&image, &path, project.as_deref())
+                                .map(|()| Some(format!("Saved {}", path.display())))
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                _ => Ok(None),
+            };
+            let _ = view.update_in(cx, |view, _, cx| {
+                view.exporting = false;
+                match result {
+                    Ok(Some(message)) => view.chats[chat_id].artifact_notice = Some(message),
+                    Ok(None) => {}
+                    Err(error) => {
+                        view.chats[chat_id].artifact_notice =
+                            Some(format!("Could not save the image. {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn attachment_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
+        column()
+            .gap_1()
+            .child(
+                row()
+                    .child(
+                        Button::new("attach-image")
+                            .ghost()
+                            .label(if self.importing == Some(self.active) {
+                                "Importing…"
+                            } else {
+                                "Attach image"
+                            })
+                            .disabled(self.importing.is_some())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.attach_image(ImageSource::Picker, window, cx)
+                            })),
+                    )
+                    .when_some(chat.attachment.as_ref(), |line, image| {
+                        line.child(div().flex_1().truncate().child(format!(
+                            "{} · {} × {}",
+                            image.name, image.width, image.height
+                        )))
+                        .child(
+                            Button::new("remove-attachment")
+                                .ghost()
+                                .label("Remove")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.chats[view.active].attachment = None;
+                                    view.save(cx);
+                                })),
+                        )
+                    }),
+            )
+            .when(self.provider.profile().is_none(), |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Configure a model with tool calling to edit by prompt."),
+                )
+            })
+    }
+
+    pub(super) fn image_card(
+        &self,
+        output: &ImageFile,
+        source: Option<&ImageFile>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let id = output.id().to_string();
+        let shown = self.preview == Some(output.id());
+        let export = output.clone();
+        let reuse = output.clone();
+        let preview_id = output.id();
+        let show_image = |label: &'static str, path: PathBuf| {
+            column()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                .child(
+                    div()
+                        .rounded_md()
+                        .bg(rgb(0xf0f0f5))
+                        .h(px(200.))
+                        .overflow_hidden()
+                        .child(img(path).size_full().object_fit(ObjectFit::Contain)),
+                )
+        };
+        column()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(output.name.clone()),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("{} × {} pixels", output.width, output.height)),
+            )
+            .when(shown, |card| match self.storage.as_ref() {
+                Some(storage) => {
+                    let store = storage.artifacts();
+                    card.child(
+                        row()
+                            .items_start()
+                            .when_some(source, |row, source| {
+                                row.child(show_image("Before", store.path(source)))
+                            })
+                            .child(show_image("After", store.path(output))),
+                    )
+                }
+                None => card,
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        Button::new(format!("compare-{id}"))
+                            .ghost()
+                            .label(if shown { "Hide preview" } else { "Compare" })
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.preview =
+                                    (view.preview != Some(preview_id)).then_some(preview_id);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("save-{id}"))
+                            .primary()
+                            .label("Save as…")
+                            .disabled(self.exporting)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.export_image(export.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("reuse-{id}"))
+                            .ghost()
+                            .label("Use as input")
+                            .disabled(self.run.is_some() || self.importing.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let chat = &mut view.chats[view.active];
+                                chat.attachment = Some(reuse.clone());
+                                chat.skill = Skill::EditImage;
+                                chat.artifact_notice = None;
+                                view.input.update(cx, |state, cx| state.focus(window, cx));
+                                view.save(cx);
+                            })),
+                    ),
+            )
+    }
+}

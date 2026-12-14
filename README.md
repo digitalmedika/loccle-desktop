@@ -57,6 +57,22 @@ workspace at a time.
 - Select **Stop** to cancel a response. One response can run at a time.
   If you switch chats, **View active chat** takes you back to the running one.
 
+## Edit a local image
+
+1. Open Chat or a conversation under Projects and select **Edit Image**.
+2. Choose **Attach image**, drop an image onto the composer, or paste an image
+   into the message field. Attach one PNG, JPEG, or WebP at a time.
+3. Send a request such as `Fit this on a white 1080 × 1080 canvas without cropping.`
+4. Use **Compare** to review the original and result, **Save as…** to export a
+   new file, or **Use as input** to start an edit from the result.
+
+The skill supports resize, padding, crop by coordinates, and conversion to PNG
+or JPEG. A chat model with tool calling interprets the prompt. It receives the
+request and image dimensions, while the app processes the pixels locally.
+Attachments and results stay in the app data directory and reopen from the
+conversation history. Projects export inside the registered folder. Export
+requires a new file name.
+
 ## Verify
 
 ```sh
@@ -76,4 +92,12 @@ To send one test prompt to the provider configured in the environment or
 
 ```sh
 cargo test --locked configured_provider_smoke -- --ignored
+```
+
+Run the optional Edit Image integration test against your configured model.
+It sends a synthetic edit request and dimensions while processing the fixture
+image locally.
+
+```sh
+cargo test --locked configured_image_skill_smoke -- --ignored
 ```

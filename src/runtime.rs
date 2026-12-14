@@ -1,3 +1,4 @@
+use crate::artifacts::{Edit, ImageJob, PendingImage};
 use crate::provider::Provider;
 use std::{path::PathBuf, time::Duration};
 
@@ -54,6 +55,7 @@ pub enum Update {
     Text(String),
     Done(Vec<AgentMessage>),
     Approval(Approval),
+    Image(PendingImage),
     Stopped,
     Error(String),
 }
@@ -75,26 +77,91 @@ impl Approval {
     }
 }
 
+#[derive(Default)]
+pub enum RunTools {
+    #[default]
+    None,
+    Project(PathBuf),
+    Image(ImageJob),
+}
+
+fn configure_image(
+    config: &mut AgentConfig,
+    job: ImageJob,
+    events: async_channel::Sender<Update>,
+) -> Result<(), String> {
+    config.system_prompt = Some(format!(
+        "{}\nCurrent attachment: {} × {} pixels. Call edit_image using only edit parameters.",
+        crate::skills::image_instructions()?,
+        job.input.width,
+        job.input.height,
+    ));
+    config.max_iterations = Some(8);
+    config.tools.push(loccle::create_tool(
+        "edit_image",
+        "Edit the selected image locally. Use resize, pad, crop, or convert. Return a previewable PNG or JPEG.",
+        serde_json::json!({
+            "type": "object",
+            "required": ["operation"],
+            "properties": {
+                "operation": {"type":"string","enum":["resize","pad","crop","convert"]},
+                "width": {"type":"integer","minimum":1,"maximum":8192},
+                "height": {"type":"integer","minimum":1,"maximum":8192},
+                "x": {"type":"integer","minimum":0},
+                "y": {"type":"integer","minimum":0},
+                "background": {"type":"string","description":"Optional #RRGGBB color for pad"},
+                "format": {"type":"string","enum":["png","jpeg"]}
+            },
+            "additionalProperties": false
+        }),
+        move |edit: Edit, ctx| {
+            let job = job.clone();
+            let events = events.clone();
+            async move {
+                let task = tokio::task::spawn_blocking(move || {
+                    let file = job.store.edit(&job.input, edit).map_err(|e| e.to_string())?;
+                    Ok::<_, String>(PendingImage::new(job.store, file))
+                });
+                let output = tokio::select! {
+                    biased;
+                    _ = ctx.cancellation_token.cancelled() => return Err("Image edit stopped.".to_owned()),
+                    result = task => result.map_err(|e| e.to_string())??,
+                };
+                let file = output.file();
+                let summary = serde_json::json!({"id":file.id(),"width":file.width,"height":file.height});
+                events.try_send(Update::Image(output)).map_err(|_| "The image preview is unavailable.")?;
+                Ok::<_, String>(summary)
+            }
+        },
+    ).arced());
+    Ok(())
+}
+
 // A dedicated channel per run prevents late updates from reaching another chat.
 pub fn start(
     provider: Provider,
     history: Vec<AgentMessage>,
     prompt: String,
-    project: Option<PathBuf>,
+    tools: RunTools,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
-    launch(
-        config,
-        prompt,
-        project.filter(|_| provider.profile().is_some()),
-    )
+    let tools = match tools {
+        RunTools::Image(_) if provider.profile().is_none() => {
+            return Err(std::io::Error::other(
+                "Configure a model with tool calling to use Edit Image.",
+            ));
+        }
+        RunTools::Project(_) if provider.profile().is_none() => RunTools::None,
+        tools => tools,
+    };
+    launch(config, prompt, tools)
 }
 
 fn launch(
     config: AgentConfig,
     prompt: String,
-    project: Option<PathBuf>,
+    tools: RunTools,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let (tx, rx) = async_channel::unbounded();
     let (stop, cancel) = oneshot::channel();
@@ -102,7 +169,7 @@ fn launch(
         .name("loccle-agent".into())
         .spawn(move || {
             let outcome =
-                run(config, prompt, project, cancel, tx.clone()).unwrap_or_else(Update::Error);
+                run(config, prompt, tools, cancel, tx.clone()).unwrap_or_else(Update::Error);
             let _ = tx.try_send(outcome);
         })?;
     Ok((stop, rx))
@@ -111,7 +178,7 @@ fn launch(
 fn run(
     mut config: AgentConfig,
     prompt: String,
-    project: Option<PathBuf>,
+    tools: RunTools,
     mut cancel: oneshot::Receiver<()>,
     tx: async_channel::Sender<Update>,
 ) -> Result<Update, String> {
@@ -120,32 +187,36 @@ fn run(
         .build()
         .map_err(|e| e.to_string())?;
     let stop_approval = CancellationToken::new();
-    if let Some(root) = project {
-        config.cwd = Some(root);
-        config.tools.push(loccle::core::read_files_tool().arced());
-        config
-            .tool_policies
-            .insert("read_files".into(), ToolPolicy::require_approval());
-        let events = tx.clone();
-        let stop = stop_approval.clone();
-        config.request_tool_approval = Some(loccle::approval_handler(move |request| {
-            let events = events.clone();
-            let stop = stop.clone();
-            async move {
-                let (reply, decision) = oneshot::channel();
-                if events
-                    .try_send(Update::Approval(Approval { request, reply }))
-                    .is_err()
-                {
-                    return ToolApprovalResult::reject("Approval dialog is unavailable.");
+    match tools {
+        RunTools::None => {}
+        RunTools::Image(job) => configure_image(&mut config, job, tx.clone())?,
+        RunTools::Project(root) => {
+            config.cwd = Some(root);
+            config.tools.push(loccle::core::read_files_tool().arced());
+            config
+                .tool_policies
+                .insert("read_files".into(), ToolPolicy::require_approval());
+            let events = tx.clone();
+            let stop = stop_approval.clone();
+            config.request_tool_approval = Some(loccle::approval_handler(move |request| {
+                let events = events.clone();
+                let stop = stop.clone();
+                async move {
+                    let (reply, decision) = oneshot::channel();
+                    if events
+                        .try_send(Update::Approval(Approval { request, reply }))
+                        .is_err()
+                    {
+                        return ToolApprovalResult::reject("Approval dialog is unavailable.");
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => ToolApprovalResult::reject("Run stopped."),
+                        answer = decision => answer.unwrap_or_else(|_| ToolApprovalResult::reject("Approval dismissed.")),
+                    }
                 }
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => ToolApprovalResult::reject("Run stopped."),
-                    answer = decision => answer.unwrap_or_else(|_| ToolApprovalResult::reject("Approval dismissed.")),
-                }
-            }
-        }));
+            }));
+        }
     }
     let mut agent = Agent::new(config).map_err(|_| "Check provider configuration".to_string())?;
     agent.subscribe(move |event| {
@@ -157,7 +228,7 @@ fn run(
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(Update::Stopped);
     }
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let task = agent.run(prompt);
         tokio::pin!(task);
         if let std::task::Poll::Ready(result) = futures::poll!(&mut task) {
@@ -173,7 +244,9 @@ fn run(
             result = &mut task => result,
         };
         outcome(result)
-    })
+    });
+    runtime.shutdown_background();
+    result
 }
 
 fn outcome(result: loccle::AgentRunResult) -> Result<Update, String> {
@@ -259,7 +332,7 @@ mod tests {
                     ..Default::default()
                 },
                 "Read fixture.txt".into(),
-                Some(folder.clone()),
+                RunTools::Project(folder.clone()),
             )
             .unwrap();
             let Update::Approval(request) = updates.recv_blocking().unwrap() else {
@@ -293,9 +366,120 @@ mod tests {
         }
     }
 
+    struct EditModel;
+
+    impl AgentModel for EditModel {
+        fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+            assert_eq!(request.tools.len(), 1);
+            assert_eq!(request.tools[0].name, "edit_image");
+            assert!(request.system_prompt.unwrap().contains("12 × 6"));
+            let has_output = request
+                .messages
+                .iter()
+                .any(|message| message.role == loccle::AgentMessageRole::Tool);
+            let (event, reason) = if has_output {
+                (
+                    AgentModelEvent::TextDelta {
+                        text: "Done".into(),
+                    },
+                    AgentModelFinishReason::Stop,
+                )
+            } else {
+                (
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(0),
+                        tool_call_id: Some("edit-1".into()),
+                        tool_name: Some("edit_image".into()),
+                        input_text: None,
+                        input: Some(
+                            serde_json::json!({"operation":"pad","width":1080,"height":1080}),
+                        ),
+                        metadata: None,
+                    },
+                    AgentModelFinishReason::ToolCalls,
+                )
+            };
+            stream::iter([
+                event,
+                AgentModelEvent::Finish {
+                    reason,
+                    request_id: None,
+                    error: None,
+                    error_class: None,
+                    error_retryable: None,
+                },
+            ])
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn skill_runs_local_image_tool_and_publishes_result() {
+        use crate::artifacts::ImageStore;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fixture.png");
+        image::RgbaImage::new(12, 6).save(&source).unwrap();
+        let store = ImageStore::new(dir.path().join("artifacts"));
+        let input = store.import(&source).unwrap();
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(EditModel)),
+                ..Default::default()
+            },
+            "Pad my image to a square".into(),
+            RunTools::Image(ImageJob {
+                store: store.clone(),
+                input,
+            }),
+        )
+        .unwrap();
+        let Update::Image(image) = updates.recv_blocking().unwrap() else {
+            panic!("Expected a validated image");
+        };
+        let output = image.keep();
+        assert_eq!((output.width, output.height), (1080, 1080));
+        assert!(store.path(&output).exists());
+        assert!(matches!(updates.recv_blocking().unwrap(), Update::Text(_)));
+        assert!(matches!(updates.recv_blocking().unwrap(), Update::Done(_)));
+    }
+
+    #[test]
+    #[ignore = "Sends a synthetic edit prompt to the configured provider"]
+    fn configured_image_skill_smoke() {
+        use crate::artifacts::ImageStore;
+        let provider = Provider::load();
+        assert!(provider.profile().is_some(), "Set provider configuration");
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("synthetic.png");
+        image::RgbaImage::new(12, 6).save(&source).unwrap();
+        let store = ImageStore::new(dir.path().join("artifacts"));
+        let input = store.import(&source).unwrap();
+        let (_stop, updates) = start(provider, vec![],
+            "Use the image tool to center the attachment on a white 1080 by 1080 canvas, preserving its aspect ratio. Save as PNG.".into(),
+            RunTools::Image(ImageJob { store: store.clone(), input }),
+        ).unwrap();
+        let mut edited = false;
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Image(image) => {
+                    let output = image.keep();
+                    assert_eq!((output.width, output.height), (1080, 1080));
+                    assert!(store.path(&output).is_file());
+                    edited = true;
+                }
+                Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected edit update: {other:?}"),
+            }
+        }
+        assert!(edited, "Provider did not call edit_image");
+    }
+
     #[test]
     fn streams_and_finishes() {
-        let (_stop, events) = start(Provider::Demo, vec![], "Hello 世界".into(), None).unwrap();
+        let (_stop, events) =
+            start(Provider::Demo, vec![], "Hello 世界".into(), RunTools::None).unwrap();
         let mut answer = String::new();
         loop {
             match events.recv_blocking().unwrap() {
@@ -314,7 +498,8 @@ mod tests {
     #[test]
     fn stop_before_and_during_stream() {
         for immediate in [true, false] {
-            let (stop, events) = start(Provider::Demo, vec![], "Stop".into(), None).unwrap();
+            let (stop, events) =
+                start(Provider::Demo, vec![], "Stop".into(), RunTools::None).unwrap();
             if !immediate {
                 assert!(matches!(events.recv_blocking(), Ok(Update::Text(_))));
             }

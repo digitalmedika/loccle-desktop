@@ -41,6 +41,10 @@ impl Storage {
         })
     }
 
+    pub fn artifacts(&self) -> crate::artifacts::ImageStore {
+        crate::artifacts::ImageStore::new(self.directory.join("artifacts"))
+    }
+
     fn path(&self) -> PathBuf {
         self.directory.join("workspace.json")
     }

@@ -175,14 +175,19 @@ mod tests {
     #[test]
     #[ignore = "Sends one short prompt to the configured provider"]
     fn configured_provider_smoke() {
-        use crate::runtime::{Update, start};
+        use crate::runtime::{RunTools, Update, start};
         let provider = Provider::load();
         assert!(
             matches!(provider, Provider::Configured(_)),
             "Set provider configuration"
         );
-        let (_stop, updates) =
-            start(provider, Vec::new(), "Reply with only OK.".into(), None).unwrap();
+        let (_stop, updates) = start(
+            provider,
+            Vec::new(),
+            "Reply with only OK.".into(),
+            RunTools::None,
+        )
+        .unwrap();
         let mut text = String::new();
         loop {
             match updates.recv_blocking().unwrap() {
@@ -257,7 +262,7 @@ mod tests {
 
     #[test]
     fn chat_streams_from_local_provider_and_keeps_context() {
-        use crate::runtime::{Update, start};
+        use crate::runtime::{RunTools, Update, start};
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
@@ -313,7 +318,8 @@ mod tests {
         });
         let mut history = vec![];
         for prompt in ["first question", "second question"] {
-            let (_stop, events) = start(provider.clone(), history, prompt.into(), None).unwrap();
+            let (_stop, events) =
+                start(provider.clone(), history, prompt.into(), RunTools::None).unwrap();
             let mut text = String::new();
             history = loop {
                 match events.recv_blocking().unwrap() {

@@ -1,5 +1,7 @@
+mod artifacts;
 mod provider;
 mod runtime;
+mod skills;
 mod storage;
 mod ui;
 

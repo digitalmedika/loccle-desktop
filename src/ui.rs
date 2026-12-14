@@ -1,6 +1,12 @@
+mod images;
+
 use std::path::PathBuf;
 
-use crate::storage::Storage;
+use crate::{
+    artifacts::{ImageFile, ImageJob},
+    skills::Skill,
+    storage::Storage,
+};
 use gpui_kit::{
     base::Disableable,
     component::{
@@ -15,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::provider::{Profile, Provider};
-use crate::runtime::{self, Approval, Update};
+use crate::runtime::{self, Approval, RunTools, Update};
 
 const INK: u32 = 0x242532;
 const MUTED: u32 = 0x6b7081;
@@ -43,6 +49,10 @@ fn column() -> Div {
 struct Turn {
     messages: Vec<AgentMessage>,
     status: TurnStatus,
+    #[serde(default)]
+    attachment: Option<ImageFile>,
+    #[serde(default)]
+    images: Vec<ImageFile>,
     #[serde(skip)]
     streaming: String,
 }
@@ -112,6 +122,12 @@ struct Chat {
     project: Option<PathBuf>,
     turns: Vec<Turn>,
     draft: String,
+    #[serde(default)]
+    skill: Skill,
+    #[serde(default)]
+    attachment: Option<ImageFile>,
+    #[serde(skip)]
+    artifact_notice: Option<String>,
     #[serde(skip)]
     scroll: ScrollHandle,
     #[serde(skip)]
@@ -198,6 +214,9 @@ pub struct Desktop {
     environment: Provider,
     profile: Option<Profile>,
     settings: Option<ProviderForm>,
+    importing: Option<usize>,
+    exporting: bool,
+    preview: Option<uuid::Uuid>,
     storage: Option<Storage>,
     storage_error: Option<String>,
     draft_save: Option<Task<()>>,
@@ -292,6 +311,9 @@ impl Desktop {
             environment,
             profile: workspace.profile,
             settings: None,
+            importing: None,
+            exporting: false,
+            preview: None,
             storage,
             storage_error,
             draft_save: None,
@@ -380,6 +402,7 @@ impl Desktop {
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats[self.active].draft = self.input.read(cx).value().to_string();
         self.active = index;
+        self.preview = None;
         self.settings = None;
         self.error = None;
         let draft = self.chats[index].draft.clone();
@@ -492,6 +515,35 @@ impl Desktop {
             cx.notify();
             return;
         }
+        let (tools, attachment) = if chat.skill == Skill::EditImage {
+            if self.importing == Some(id) {
+                return;
+            }
+            let Some(input) = chat.attachment.clone() else {
+                self.error = Some("Attach an image before sending.".into());
+                cx.notify();
+                return;
+            };
+            let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
+                self.error = Some("Image editing needs local workspace storage.".into());
+                cx.notify();
+                return;
+            };
+            (
+                RunTools::Image(ImageJob {
+                    store,
+                    input: input.clone(),
+                }),
+                Some(input),
+            )
+        } else {
+            let tools = chat
+                .project
+                .clone()
+                .filter(|_| chat.file_tools)
+                .map_or(RunTools::None, RunTools::Project);
+            (tools, None)
+        };
         let history: Vec<_> = chat
             .turns
             .iter()
@@ -499,9 +551,8 @@ impl Desktop {
             .flat_map(Turn::model_history)
             .collect();
         let history_len = history.len();
-        let project = chat.project.clone().filter(|_| chat.file_tools);
         let (stop, events) =
-            match runtime::start(self.provider.clone(), history, prompt.clone(), project) {
+            match runtime::start(self.provider.clone(), history, prompt.clone(), tools) {
                 Ok(pair) => pair,
                 Err(e) => {
                     self.error = Some(e.to_string());
@@ -518,10 +569,13 @@ impl Desktop {
         chat.turns.push(Turn {
             messages: vec![AgentMessage::user(prompt)],
             status: TurnStatus::Running,
+            attachment,
+            images: Vec::new(),
             streaming: String::new(),
         });
         chat.scroll.scroll_to_bottom();
         chat.draft.clear();
+        chat.artifact_notice = None;
         self.save(cx);
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -534,6 +588,7 @@ impl Desktop {
                     .recv()
                     .await
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
+                let image_ready = matches!(&event, Update::Image(_));
                 let done = matches!(&event, Update::Done(_) | Update::Stopped | Update::Error(_));
                 if this
                     .update(cx, |this, cx| {
@@ -548,6 +603,14 @@ impl Desktop {
                                     run.approval = Some(approval);
                                 }
                             }
+                            Update::Image(output) => {
+                                if this.run.as_ref().is_some_and(|run| run.stop.is_some()) {
+                                    if this.active == id {
+                                        this.preview = Some(output.file().id());
+                                    }
+                                    turn.images.push(output.keep());
+                                }
+                            }
                             Update::Stopped => turn.interrupt("Stopped".into()),
                             Update::Error(e) => turn.interrupt(e),
                             Update::Done(history) => {
@@ -559,6 +622,8 @@ impl Desktop {
                         chat.scroll.scroll_to_bottom();
                         if done {
                             this.run = None;
+                        }
+                        if done || image_ready {
                             this.save(cx);
                         }
                         cx.notify();
@@ -840,6 +905,8 @@ impl Desktop {
     }
 
     fn composer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let chat = &self.chats[self.active];
+        let view = cx.weak_entity();
         let busy = self.run.is_some();
         let other = self.run.as_ref().is_some_and(|run| run.chat != self.active);
         let approval = self
@@ -868,14 +935,32 @@ impl Desktop {
             .when_some(approval, |composer, approval| {
                 composer.child(self.approval_panel(approval, cx))
             })
+            .when_some(chat.artifact_notice.clone(), |composer, notice| {
+                composer.child(div().text_sm().text_color(rgb(MUTED)).child(notice))
+            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_color(rgb(0xac3640)).child(e))
             })
             .child(
                 column()
+                    .id("message-composer")
                     .gap_2()
                     .p_3()
                     .rounded_xl()
+                    .when(chat.skill == Skill::EditImage && !busy, |composer| {
+                        composer.on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                            if let [path] = paths.paths() {
+                                view.attach_image(
+                                    images::ImageSource::File(path.clone()),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                view.error = Some("Attach one image at a time.".into());
+                                cx.notify();
+                            }
+                        }))
+                    })
                     .border_1()
                     .border_color(rgb(0xd5d4e3))
                     .bg(white())
@@ -883,8 +968,35 @@ impl Desktop {
                     .child(
                         Textarea::new(&self.input)
                             .appearance(false)
-                            .aria_label("Message"),
+                            .aria_label("Message")
+                            .on_paste(move |item, window, cx| {
+                                let Some(image) =
+                                    item.entries().iter().find_map(|entry| match entry {
+                                        ClipboardEntry::Image(image) => Some(image),
+                                        _ => None,
+                                    })
+                                else {
+                                    return false;
+                                };
+                                view.update(cx, |view, cx| {
+                                    if view.chats[view.active].skill != Skill::EditImage
+                                        || view.run.is_some()
+                                    {
+                                        return false;
+                                    }
+                                    view.attach_image(
+                                        images::ImageSource::Clipboard(image.bytes.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                    true
+                                })
+                                .unwrap_or(false)
+                            }),
                     )
+                    .when(chat.skill == Skill::EditImage && !busy, |composer| {
+                        composer.child(self.attachment_controls(chat, cx))
+                    })
                     .child(
                         row()
                             .justify_between()
@@ -893,9 +1005,20 @@ impl Desktop {
                                     .text_color(rgb(MUTED))
                                     .text_sm()
                                     .child(icon("sparkles", ACCENT, 16.))
-                                    .child("General")
+                                    .children(Skill::ALL.into_iter().map(|skill| {
+                                        Button::new(skill.label())
+                                            .label(skill.label())
+                                            .when(skill != chat.skill, |button| button.ghost())
+                                            .disabled(busy)
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.chats[view.active].skill = skill;
+                                                view.error = None;
+                                                view.save(cx);
+                                            }))
+                                    }))
                                     .when(
-                                        self.chats[self.active].project.is_some()
+                                        chat.skill == Skill::General
+                                            && chat.project.is_some()
                                             && self.provider.profile().is_some()
                                             && !busy,
                                         |row| {
@@ -1037,6 +1160,11 @@ impl Render for Desktop {
                             .child("Loccle"),
                     )
                     .child(turn.answer())
+                    .children(
+                        turn.images
+                            .iter()
+                            .map(|image| self.image_card(image, turn.attachment.as_ref(), cx)),
+                    )
                     .when_some(
                         match &turn.status {
                             TurnStatus::Incomplete(notice) => Some(notice.clone()),
@@ -1137,6 +1265,8 @@ mod tests {
                     turns: vec![Turn {
                         messages: vec![loccle::AgentMessage::user("First message")],
                         status: TurnStatus::Running,
+                        attachment: None,
+                        images: Vec::new(),
                         streaming: "unsaved partial response".into(),
                     }],
                     ..Default::default()
@@ -1246,6 +1376,60 @@ mod tests {
                             });
                         })
                         .unwrap();
+                    let fixture = directory.path().join("preview.png");
+                    image::RgbaImage::from_pixel(12, 6, image::Rgba([80, 30, 190, 255]))
+                        .save(&fixture)
+                        .unwrap();
+                    window
+                        .update(cx, |_, window, cx| {
+                            desktop.update(cx, |view, cx| {
+                                view.chats[view.active].skill = crate::skills::Skill::EditImage;
+                                view.attach_image(
+                                    super::images::ImageSource::File(fixture),
+                                    window,
+                                    cx,
+                                );
+                            })
+                        })
+                        .unwrap();
+                    for _ in 0..100 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        if desktop.read_with(cx, |view, _| view.importing.is_none()) {
+                            break;
+                        }
+                    }
+                    desktop.update(cx, |view, cx| {
+                        let chat = &mut view.chats[view.active];
+                        let input = chat.attachment.clone().expect("image attachment");
+                        let store = view.storage.as_ref().unwrap().artifacts();
+                        let output = store
+                            .edit(
+                                &input,
+                                serde_json::from_value(serde_json::json!({
+                                    "operation":"pad","width":80,"height":80
+                                }))
+                                .unwrap(),
+                            )
+                            .unwrap();
+                        view.preview = Some(output.id());
+                        chat.turns.push(Turn {
+                            messages: vec![loccle::AgentMessage::user("Pad the image")],
+                            status: TurnStatus::Complete,
+                            attachment: Some(input),
+                            images: vec![output],
+                            streaming: String::new(),
+                        });
+                        view.save(cx);
+                        let saved: Workspace =
+                            view.storage.as_ref().unwrap().load().unwrap().unwrap();
+                        assert_eq!(saved.chats[1].turns[0].images[0].width, 80);
+                        assert!(saved.chats[0].turns[0].images.is_empty());
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
                     cx.update(|cx| cx.quit());
                 })
                 .detach();
