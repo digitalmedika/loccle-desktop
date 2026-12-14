@@ -1,6 +1,6 @@
 # Loccle Desktop — Development Plan
 
-**Status** · December 14, 2026. Phases 0–2 are complete.
+**Status** · December 14, 2026. Phases 0–3 are implemented. Phase 3 has passed tests against a local image API fixture.
 
 The Linux preview uses the Loccle SDK with a saved provider profile or
 environment settings. An unconfigured installation uses the local demo.
@@ -11,7 +11,10 @@ Keys entered in the profile screen are held for the current launch.
 The built-in General and Edit Image skills are selectable per conversation.
 Edit Image processes one attachment locally through the SDK tool interface,
 with a before-and-after preview in the conversation and export to a new file.
-Image generation and prompt-based pixel editing are planned for phase 3.
+Generate Image and AI Edit use a separate GPT Image-compatible provider.
+The app sends one request per user submission, reports its stage, and validates
+the returned PNG before displaying it. A live image provider still needs
+dedicated configuration.
 See [README.md](README.md) for startup and verification instructions.
 
 Loccle Desktop is a general-purpose AI assistant built with Rust, GPUI Kit, and
@@ -244,7 +247,7 @@ design. All skills in section 3 are part of the product roadmap.
 | [x] 0 · Foundation | Build GPUI Kit 0.13.0 with the local SDK on Linux. Open a window with a sidebar, composer, and mock model. | `cargo run` opens a responsive UI. Text streams and Stop works. |
 | [x] 1 · Chat and Projects | Add provider settings, persistent sessions, Add Folder, navigation, history, search, and approvals. | Chat starts immediately. Projects require a folder. Two folders stay isolated. Restart restores lists and history. |
 | [x] 2 · Skills and attachments | Build the registry, imports, output IDs, local Edit Image operations, preview panel, and export. | The 1080 × 1080 example works in both contexts. The original hash is unchanged. The output reopens after restart. |
-| [ ] 3 · AI images | Integrate one provider for generation and editing. Handle progress, errors, and cancellation. | Generate an image, revise it with a prompt, and compare versions. A timeout never causes a duplicate submission. |
+| [x] 3 · AI images | Integrate one provider for generation and editing. Handle progress, errors, and cancellation. | Generate an image, revise it with a prompt, and compare versions. A timeout never causes a duplicate submission. |
 | [ ] 4 · Excel and Word | Test candidate libraries on representative files. Integrate workers and change previews. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |
 | [ ] 5 · Motion | Implement a simple timeline, rendering, preview, export, and cancellation. | Two images and a title produce a playable five-second clip. Stop removes partial files. |
 | [ ] 6 · Coding | Add project tools, diffs, patch and command approvals, and optional checkpoints. | Rejecting a patch leaves files unchanged. Approving it applies the reviewed changes and shows test results. |
@@ -270,8 +273,9 @@ design. All skills in section 3 are part of the product roadmap.
 
 ### Open decisions
 
-- **Image provider** — Before phase 3, compare generation and editing support,
-  cost, privacy, and cancellation behavior.
+- **Image provider** — The first adapter supports GPT Image-compatible
+  generation and edits with inline PNG responses. A deployed provider still
+  needs its own endpoint, model, and credentials.
 - **Office workers** — In phase 4, evaluate document fidelity, package size,
   and runtime requirements. If Python is selected, plan to ship its runtime
   with the app so users can open documents without configuring an environment.

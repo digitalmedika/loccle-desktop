@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::{
     artifacts::{ImageFile, ImageJob},
+    media::{ImageProvider, ImageSize, MediaJob},
     skills::Skill,
     storage::Storage,
 };
@@ -53,6 +54,8 @@ struct Turn {
     attachment: Option<ImageFile>,
     #[serde(default)]
     images: Vec<ImageFile>,
+    #[serde(default)]
+    remote_image: bool,
     #[serde(skip)]
     streaming: String,
 }
@@ -125,6 +128,8 @@ struct Chat {
     #[serde(default)]
     skill: Skill,
     #[serde(default)]
+    image_size: ImageSize,
+    #[serde(default)]
     attachment: Option<ImageFile>,
     #[serde(skip)]
     artifact_notice: Option<String>,
@@ -175,6 +180,7 @@ struct Run {
     chat: usize,
     stop: Option<oneshot::Sender<()>>,
     approval: Option<Approval>,
+    progress: Option<&'static str>,
 }
 
 struct ProviderForm {
@@ -210,6 +216,7 @@ impl ProviderForm {
 }
 
 pub struct Desktop {
+    image_provider: Result<ImageProvider, &'static str>,
     provider: Provider,
     environment: Provider,
     profile: Option<Profile>,
@@ -275,7 +282,11 @@ impl Desktop {
             &input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::PressEnter { shift: false, .. }
+                    if this.chats[this.active].skill != Skill::AiImageEdit =>
+                {
+                    this.send(window, cx);
+                }
                 InputEvent::Change => {
                     this.chats[this.active].draft = this.input.read(cx).value().to_string();
                     this.draft_save = Some(cx.spawn(async move |this, cx| {
@@ -311,6 +322,7 @@ impl Desktop {
             environment,
             profile: workspace.profile,
             settings: None,
+            image_provider: ImageProvider::load(),
             importing: None,
             exporting: false,
             preview: None,
@@ -515,7 +527,9 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let (tools, attachment) = if chat.skill == Skill::EditImage {
+        let skill = chat.skill;
+        let remote_image = skill.uses_image_provider();
+        let attachment = if skill.needs_attachment() {
             if self.importing == Some(id) {
                 return;
             }
@@ -524,53 +538,78 @@ impl Desktop {
                 cx.notify();
                 return;
             };
+            Some(input)
+        } else {
+            None
+        };
+        let store = if skill == Skill::General {
+            None
+        } else {
             let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
-                self.error = Some("Image editing needs local workspace storage.".into());
+                self.error = Some("Image skills need local workspace storage.".into());
                 cx.notify();
                 return;
             };
-            (
-                RunTools::Image(ImageJob {
-                    store,
-                    input: input.clone(),
-                }),
-                Some(input),
-            )
-        } else {
-            let tools = chat
-                .project
-                .clone()
-                .filter(|_| chat.file_tools)
-                .map_or(RunTools::None, RunTools::Project);
-            (tools, None)
+            Some(store)
         };
-        let history: Vec<_> = chat
-            .turns
-            .iter()
-            .filter(|turn| matches!(turn.status, TurnStatus::Complete))
-            .flat_map(Turn::model_history)
-            .collect();
-        let history_len = history.len();
-        let (stop, events) =
-            match runtime::start(self.provider.clone(), history, prompt.clone(), tools) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.error = Some(e.to_string());
+        let (worker, history_len) = if remote_image {
+            let provider = match &self.image_provider {
+                Ok(provider) => provider.clone(),
+                Err(error) => {
+                    self.error = Some((*error).into());
                     cx.notify();
                     return;
                 }
             };
+            let job = MediaJob {
+                provider,
+                store: store.expect("image skills have a store"),
+                size: chat.image_size,
+                attachment: attachment.clone(),
+            };
+            (runtime::start_media(job, prompt.clone()), 0)
+        } else {
+            let tools = match (store, attachment.clone()) {
+                (Some(store), Some(input)) => RunTools::Image(ImageJob { store, input }),
+                _ => chat
+                    .project
+                    .clone()
+                    .filter(|_| chat.file_tools)
+                    .map_or(RunTools::None, RunTools::Project),
+            };
+            let history: Vec<_> = chat
+                .turns
+                .iter()
+                .filter(|turn| matches!(turn.status, TurnStatus::Complete) && !turn.remote_image)
+                .flat_map(Turn::model_history)
+                .collect();
+            let len = history.len();
+            (
+                runtime::start(self.provider.clone(), history, prompt.clone(), tools),
+                len,
+            )
+        };
+        let (stop, events) = match worker {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
         self.error = None;
         self.run = Some(Run {
             chat: id,
             stop: Some(stop),
             approval: None,
+            progress: None,
         });
         chat.turns.push(Turn {
             messages: vec![AgentMessage::user(prompt)],
             status: TurnStatus::Running,
             attachment,
             images: Vec::new(),
+            remote_image,
             streaming: String::new(),
         });
         chat.scroll.scroll_to_bottom();
@@ -589,13 +628,18 @@ impl Desktop {
                     .await
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
                 let image_ready = matches!(&event, Update::Image(_));
-                let done = matches!(&event, Update::Done(_) | Update::Stopped | Update::Error(_));
+                let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
                     .update(cx, |this, cx| {
                         let chat = &mut this.chats[id];
                         let turn = chat.turns.last_mut().unwrap();
                         match event {
                             Update::Text(s) => turn.streaming.push_str(&s),
+                            Update::Progress(stage) => {
+                                if let Some(run) = &mut this.run {
+                                    run.progress = Some(stage);
+                                }
+                            }
                             Update::Approval(approval) => {
                                 if let Some(run) =
                                     this.run.as_mut().filter(|run| run.stop.is_some())
@@ -611,7 +655,18 @@ impl Desktop {
                                     turn.images.push(output.keep());
                                 }
                             }
-                            Update::Stopped => turn.interrupt("Stopped".into()),
+                            Update::MediaDone(output) => {
+                                if this.run.as_ref().is_some_and(|run| run.stop.is_some()) {
+                                    if this.active == id { this.preview = Some(output.file().id()); }
+                                    turn.images.push(output.keep());
+                                    turn.status = TurnStatus::Complete;
+                                } else {
+                                    turn.interrupt("Stopped locally. The image provider may still finish the request.".into());
+                                }
+                            }
+                            Update::Stopped => turn.interrupt(if remote_image {
+                                "Stopped locally. The image provider may still finish the request."
+                            } else { "Stopped" }.into()),
                             Update::Error(e) => turn.interrupt(e),
                             Update::Done(history) => {
                                 turn.messages = history.into_iter().skip(history_len).collect();
@@ -923,7 +978,11 @@ impl Desktop {
         } else if busy {
             "Stop"
         } else {
-            "Send"
+            match chat.skill {
+                Skill::GenerateImage => "Generate",
+                Skill::AiImageEdit => "Upload & edit",
+                _ => "Send",
+            }
         };
         column()
             .w_full()
@@ -932,6 +991,15 @@ impl Desktop {
             .pb_5()
             .gap_2()
             .flex_none()
+            .when_some(
+                self.run
+                    .as_ref()
+                    .filter(|_| !other)
+                    .and_then(|run| run.progress),
+                |composer, progress| {
+                    composer.child(div().text_sm().text_color(rgb(MUTED)).child(progress))
+                },
+            )
             .when_some(approval, |composer, approval| {
                 composer.child(self.approval_panel(approval, cx))
             })
@@ -947,7 +1015,7 @@ impl Desktop {
                     .gap_2()
                     .p_3()
                     .rounded_xl()
-                    .when(chat.skill == Skill::EditImage && !busy, |composer| {
+                    .when(chat.skill.needs_attachment() && !busy, |composer| {
                         composer.on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                             if let [path] = paths.paths() {
                                 view.attach_image(
@@ -979,7 +1047,7 @@ impl Desktop {
                                     return false;
                                 };
                                 view.update(cx, |view, cx| {
-                                    if view.chats[view.active].skill != Skill::EditImage
+                                    if !view.chats[view.active].skill.needs_attachment()
                                         || view.run.is_some()
                                     {
                                         return false;
@@ -994,14 +1062,19 @@ impl Desktop {
                                 .unwrap_or(false)
                             }),
                     )
-                    .when(chat.skill == Skill::EditImage && !busy, |composer| {
+                    .when(chat.skill.needs_attachment() && !busy, |composer| {
                         composer.child(self.attachment_controls(chat, cx))
+                    })
+                    .when(chat.skill.uses_image_provider() && !busy, |composer| {
+                        composer.child(self.media_controls(chat, cx))
                     })
                     .child(
                         row()
+                            .flex_wrap()
                             .justify_between()
                             .child(
                                 row()
+                                    .flex_wrap()
                                     .text_color(rgb(MUTED))
                                     .text_sm()
                                     .child(icon("sparkles", ACCENT, 16.))
@@ -1040,46 +1113,31 @@ impl Desktop {
                                         },
                                     ),
                             )
-                            .child(
-                                row()
-                                    .id("submit")
-                                    .rounded_lg()
-                                    .bg(rgb(ACCENT))
-                                    .text_color(white())
-                                    .px_3()
-                                    .py_2()
-                                    .cursor_pointer()
-                                    .hover(|e| e.bg(rgb(0x5145b8)))
-                                    .child(action)
-                                    .child(icon(
-                                        if busy && !other { "square" } else { "arrow-up" },
-                                        0xffffff,
-                                        16.,
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(run) = &mut this.run {
-                                            if run.chat != this.active {
-                                                let id = run.chat;
-                                                this.select(id, window, cx);
-                                            } else if let Some(stop) = run.stop.take() {
-                                                let _ = stop.send(());
-                                                run.approval = None;
-                                                cx.notify();
-                                            }
-                                        } else {
-                                            this.send(window, cx);
+                            .child(Button::new("submit").primary().label(action).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    if let Some(run) = &mut this.run {
+                                        if run.chat != this.active {
+                                            let id = run.chat;
+                                            this.select(id, window, cx);
+                                        } else if let Some(stop) = run.stop.take() {
+                                            let _ = stop.send(());
+                                            run.approval = None;
+                                            cx.notify();
                                         }
-                                    })),
-                            ),
+                                    } else {
+                                        this.send(window, cx);
+                                    }
+                                }),
+                            )),
                     ),
             )
-            .child(
-                div()
-                    .text_center()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Enter to send   ·   Shift + Enter for a new line"),
-            )
+            .child(div().text_center().text_xs().text_color(rgb(MUTED)).child(
+                if chat.skill == Skill::AiImageEdit {
+                    "Choose Upload & edit to send the selected image"
+                } else {
+                    "Enter to send   ·   Shift + Enter for a new line"
+                },
+            ))
     }
 }
 
@@ -1096,6 +1154,18 @@ impl Render for Desktop {
                 .child(self.settings_panel(form, cx));
         }
         let chat = &self.chats[self.active];
+        let model_label = if chat.skill.uses_image_provider() {
+            self.image_provider
+                .as_ref()
+                .map_or("Image provider unconfigured", ImageProvider::model)
+        } else {
+            self.provider.label()
+        };
+        let hint = match chat.skill {
+            Skill::GenerateImage => "Describe the image you want to generate.",
+            Skill::AiImageEdit => "Attach an image and describe what to change.",
+            _ => self.provider.hint(),
+        };
         let title = chat
             .project
             .as_ref()
@@ -1130,7 +1200,7 @@ impl Render for Desktop {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("How can I help?"),
                         )
-                        .child(div().text_color(rgb(MUTED)).child(self.provider.hint())),
+                        .child(div().text_color(rgb(MUTED)).child(hint)),
                 );
         }
         for turn in &chat.turns {
@@ -1160,11 +1230,9 @@ impl Render for Desktop {
                             .child("Loccle"),
                     )
                     .child(turn.answer())
-                    .children(
-                        turn.images
-                            .iter()
-                            .map(|image| self.image_card(image, turn.attachment.as_ref(), cx)),
-                    )
+                    .children(turn.images.iter().map(|image| {
+                        self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
+                    }))
                     .when_some(
                         match &turn.status {
                             TurnStatus::Incomplete(notice) => Some(notice.clone()),
@@ -1212,7 +1280,7 @@ impl Render for Desktop {
                                     .py_1()
                                     .max_w(px(280.))
                                     .truncate()
-                                    .child(self.provider.label().to_owned()),
+                                    .child(model_label.to_owned()),
                             ),
                     )
                     .when_some(
@@ -1267,6 +1335,7 @@ mod tests {
                         status: TurnStatus::Running,
                         attachment: None,
                         images: Vec::new(),
+                        remote_image: false,
                         streaming: "unsaved partial response".into(),
                     }],
                     ..Default::default()
@@ -1419,6 +1488,7 @@ mod tests {
                             status: TurnStatus::Complete,
                             attachment: Some(input),
                             images: vec![output],
+                            remote_image: false,
                             streaming: String::new(),
                         });
                         view.save(cx);

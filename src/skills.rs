@@ -5,15 +5,32 @@ pub enum Skill {
     #[default]
     General,
     EditImage,
+    GenerateImage,
+    AiImageEdit,
 }
 
 impl Skill {
-    pub const ALL: [Self; 2] = [Self::General, Self::EditImage];
+    pub const ALL: [Self; 4] = [
+        Self::General,
+        Self::EditImage,
+        Self::GenerateImage,
+        Self::AiImageEdit,
+    ];
+
+    pub fn needs_attachment(self) -> bool {
+        matches!(self, Self::EditImage | Self::AiImageEdit)
+    }
+
+    pub fn uses_image_provider(self) -> bool {
+        matches!(self, Self::GenerateImage | Self::AiImageEdit)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::EditImage => "Edit Image",
+            Self::GenerateImage => "Generate Image",
+            Self::AiImageEdit => "AI Edit",
         }
     }
 }

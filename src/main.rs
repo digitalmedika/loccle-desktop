@@ -1,4 +1,5 @@
 mod artifacts;
+mod media;
 mod provider;
 mod runtime;
 mod skills;

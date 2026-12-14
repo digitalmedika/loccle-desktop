@@ -1,5 +1,5 @@
 use crate::artifacts::{Edit, ImageJob, PendingImage};
-use crate::provider::Provider;
+use crate::{media::MediaJob, provider::Provider};
 use std::{path::PathBuf, time::Duration};
 
 use async_channel::Receiver;
@@ -56,6 +56,8 @@ pub enum Update {
     Done(Vec<AgentMessage>),
     Approval(Approval),
     Image(PendingImage),
+    MediaDone(PendingImage),
+    Progress(&'static str),
     Stopped,
     Error(String),
 }
@@ -156,6 +158,39 @@ pub fn start(
         tools => tools,
     };
     launch(config, prompt, tools)
+}
+
+pub fn start_media(
+    job: MediaJob,
+    prompt: String,
+) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
+    let (tx, rx) = async_channel::unbounded();
+    let (stop, cancel) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("loccle-media".into())
+        .spawn(move || {
+            let outcome = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    let outcome = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = cancel => Update::Stopped,
+                            result = job.execute(prompt, |stage| {
+                                let _ = tx.try_send(Update::Progress(stage));
+                            }) => result.map_or_else(Update::Error, Update::MediaDone),
+                        }
+                    });
+                    runtime.shutdown_background();
+                    outcome
+                }
+                Err(_) => Update::Error("Could not start the image worker.".into()),
+            };
+            let _ = tx.try_send(outcome);
+        })?;
+    Ok((stop, rx))
 }
 
 fn launch(

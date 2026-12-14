@@ -61,22 +61,25 @@ impl Profile {
     }
 }
 
+pub(crate) fn environment_values() -> Result<impl FnMut(&str) -> Option<String>, &'static str> {
+    let path = Path::new(".env");
+    let mut values = HashMap::new();
+    if path.exists() {
+        let lines = dotenvy::from_path_iter(path).map_err(|_| "Cannot open .env")?;
+        for line in lines {
+            let (name, value) = line.map_err(|_| "Check the syntax of .env")?;
+            values.insert(name, value);
+        }
+    }
+    Ok(move |name: &str| std::env::var(name).ok().or_else(|| values.remove(name)))
+}
+
 impl Provider {
     pub fn load() -> Self {
-        let path = Path::new(".env");
-        let mut values = HashMap::new();
-        if path.exists() {
-            let Ok(lines) = dotenvy::from_path_iter(path) else {
-                return Self::Invalid("Cannot open .env");
-            };
-            for line in lines {
-                let Ok((name, value)) = line else {
-                    return Self::Invalid("Check the syntax of .env");
-                };
-                values.insert(name, value);
-            }
+        match environment_values() {
+            Ok(read) => Self::from_values(read),
+            Err(error) => Self::Invalid(error),
         }
-        Self::from_values(|name| std::env::var(name).ok().or_else(|| values.remove(name)))
     }
 
     fn from_values(mut get: impl FnMut(&str) -> Option<String>) -> Self {

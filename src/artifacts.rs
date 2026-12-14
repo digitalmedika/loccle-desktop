@@ -150,6 +150,33 @@ impl ImageStore {
         )
     }
 
+    pub fn read_upload(
+        &self,
+        image: &ImageFile,
+    ) -> Result<(Vec<u8>, &'static str, &'static str), BoxError> {
+        let file = File::open(self.path(image))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_INPUT_BYTES {
+            return Err("The stored attachment exceeds the 32 MiB upload limit.".into());
+        }
+        let (mime, name) = match image.format {
+            OutputFormat::Png => ("image/png", "attachment.png"),
+            OutputFormat::Jpeg => ("image/jpeg", "attachment.jpg"),
+        };
+        Ok((bytes, mime, name))
+    }
+
+    pub fn store_provider_png(&self, bytes: Vec<u8>, name: String) -> Result<ImageFile, BoxError> {
+        if bytes.len() as u64 > MAX_INPUT_BYTES {
+            return Err("The provider returned an image larger than 32 MiB.".into());
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("The image provider did not return a PNG.".into());
+        }
+        self.write(decode_bytes(bytes)?, name, OutputFormat::Png)
+    }
+
     pub fn edit(&self, source: &ImageFile, edit: Edit) -> Result<ImageFile, BoxError> {
         let image = decode(&self.path(source), false)?;
         let image = match edit.operation {

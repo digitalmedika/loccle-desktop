@@ -162,20 +162,68 @@ impl Desktop {
                         )
                     }),
             )
-            .when(self.provider.profile().is_none(), |panel| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("Configure a model with tool calling to edit by prompt."),
-                )
-            })
+            .when(
+                chat.skill == Skill::EditImage && self.provider.profile().is_none(),
+                |panel| {
+                    panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Configure a model with tool calling to edit by prompt."),
+                    )
+                },
+            )
+    }
+
+    pub(super) fn media_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
+        let mut controls = column().gap_1();
+        match &self.image_provider {
+            Ok(provider) => {
+                let transfer = match chat.skill {
+                    Skill::AiImageEdit => "The prompt and attached image will be sent to",
+                    _ => "The prompt will be sent to",
+                };
+                controls = controls
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Size"))
+                            .children(ImageSize::ALL.into_iter().map(|size| {
+                                Button::new(size.label())
+                                    .label(size.label())
+                                    .when(size != chat.image_size, |button| button.ghost())
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.chats[view.active].image_size = size;
+                                        view.save(cx);
+                                    }))
+                            })),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{transfer} {} · {}",
+                        provider.destination(),
+                        provider.model()
+                    )))
+                    .when(provider.destination().starts_with("http://"), |panel| {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xac3640))
+                                .child("This HTTP connection is unencrypted."),
+                        )
+                    });
+            }
+            Err(error) => {
+                controls = controls.child(div().text_xs().text_color(rgb(MUTED)).child(*error));
+            }
+        }
+        controls
     }
 
     pub(super) fn image_card(
         &self,
         output: &ImageFile,
         source: Option<&ImageFile>,
+        remote_image: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = output.id().to_string();
@@ -258,7 +306,11 @@ impl Desktop {
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 let chat = &mut view.chats[view.active];
                                 chat.attachment = Some(reuse.clone());
-                                chat.skill = Skill::EditImage;
+                                chat.skill = if remote_image {
+                                    Skill::AiImageEdit
+                                } else {
+                                    Skill::EditImage
+                                };
                                 chat.artifact_notice = None;
                                 view.input.update(cx, |state, cx| state.focus(window, cx));
                                 view.save(cx);

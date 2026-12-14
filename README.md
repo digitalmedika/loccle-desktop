@@ -73,6 +73,33 @@ Attachments and results stay in the app data directory and reopen from the
 conversation history. Projects export inside the registered folder. Export
 requires a new file name.
 
+## Generate or edit with an image provider
+
+Configure the image service separately in `.env`, then restart Loccle.
+
+```dotenv
+IMAGE_PROVIDER_BASE_URL=https://api.openai.com/v1
+IMAGE_PROVIDER_MODEL=gpt-image-2
+IMAGE_PROVIDER_API_KEY=your-image-api-key
+```
+
+Loccle uses the GPT Image-compatible API with inline PNG results. An
+authentication-free compatible server can omit `IMAGE_PROVIDER_API_KEY`.
+See the [image generation API](https://developers.openai.com/api/reference/resources/images/methods/generate)
+and [image edits API](https://developers.openai.com/api/reference/resources/images/methods/edit).
+
+- **Generate Image** sends the current prompt and selected size. Choose Auto,
+  Square (1024 × 1024), Landscape (1536 × 1024), or Portrait (1024 × 1536).
+- **AI Edit** uploads one attachment and the current prompt after you select
+  **Upload & edit**. The composer shows the destination. Start a revision
+  from an earlier result with **Use as input**.
+- **Stop** cancels the local request. The provider may still finish and charge
+  for work it already accepted. Timeout and connection failures require a
+  fresh user submission.
+
+The image service receives the current prompt and, for edits, the selected
+attachment. Chat history and chat credentials stay out of these requests.
+
 ## Verify
 
 ```sh
