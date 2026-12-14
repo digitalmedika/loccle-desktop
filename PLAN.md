@@ -1,11 +1,13 @@
 # Loccle Desktop — Development Plan
 
-**Status** · December 14, 2026. Phase 0 is complete. Phase 1 has started.
+**Status** · December 14, 2026. Phases 0 and 1 are complete.
 
-The Linux preview uses the Loccle SDK with a provider configured through
-environment variables or `.env`, with a local demo when unconfigured. Chat
-history, project folders, drafts, and navigation work in memory. A settings
-screen, persistence, search, and tool approvals remain open for phase 1.
+The Linux preview uses the Loccle SDK with a saved provider profile or
+environment settings. An unconfigured installation uses the local demo.
+The app restores chat history, project folders, drafts, and the last selected
+chat. Sidebar search and project reconnection are available. Users can enable
+workspace file reads per project conversation and approve or deny each read.
+Keys entered in the profile screen are held for the current launch.
 See [README.md](README.md) for startup and verification instructions.
 
 Loccle Desktop is a general-purpose AI assistant built with Rust, GPUI Kit, and
@@ -184,8 +186,11 @@ Tokio worker ───── session controller ──────────�
 
 ### Storage and permissions
 
-- Keep desktop data in the user's application data directory, separate from
-  CLI data. Use [SessionStore](../loccle/src/core/session_store.rs) and
+- The current preview atomically saves a versioned workspace file with SDK
+  messages, project paths, drafts, and the active chat. This keeps those
+  records consistent during restart without making a separate transcript copy.
+  When integrating managed sessions for tool-enabled runs, evaluate migration
+  to [SessionStore](../loccle/src/core/session_store.rs) and
   [SqliteSessionPersistence](../loccle/src/core/sqlite_session_persistence.rs)
   for SDK session records. The SDK keeps transcripts and related files on disk.
   Use `read_display_messages` to render saved history.
@@ -233,7 +238,7 @@ design. All skills in section 3 are part of the product roadmap.
 | Phase | Work | Exit criteria |
 | --- | --- | --- |
 | [x] 0 · Foundation | Build GPUI Kit 0.13.0 with the local SDK on Linux. Open a window with a sidebar, composer, and mock model. | `cargo run` opens a responsive UI. Text streams and Stop works. |
-| [ ] 1 · Chat and Projects | Add provider settings, persistent sessions, Add Folder, navigation, history, search, and approvals. | Chat starts immediately. Projects require a folder. Two folders stay isolated. Restart restores lists and history. |
+| [x] 1 · Chat and Projects | Add provider settings, persistent sessions, Add Folder, navigation, history, search, and approvals. | Chat starts immediately. Projects require a folder. Two folders stay isolated. Restart restores lists and history. |
 | [ ] 2 · Skills and attachments | Build the registry, imports, output IDs, local Edit Image operations, preview panel, and export. | The 1080 × 1080 example works in both contexts. The original hash is unchanged. The output reopens after restart. |
 | [ ] 3 · AI images | Integrate one provider for generation and editing. Handle progress, errors, and cancellation. | Generate an image, revise it with a prompt, and compare versions. A timeout never causes a duplicate submission. |
 | [ ] 4 · Excel and Word | Test candidate libraries on representative files. Integrate workers and change previews. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |

@@ -13,9 +13,14 @@ then run the following command from a Linux desktop session.
 cargo run --locked
 ```
 
-At startup the app reads provider settings from the environment and the
-working directory's `.env` file. Environment variables take precedence. Restart
-the app after changing settings. Keep the API key out of version control.
+Open **Provider settings** in the sidebar to choose a provider ID, API base
+URL, and model. The profile saves locally. An API key entered in that screen
+lasts until the app closes. A blank key keeps an existing key for the same
+provider and base URL.
+
+**Use environment** clears the saved profile. The app reads the environment
+and the working directory's `.env` file at startup. Environment variables
+take precedence over the file. Restart after changing `.env`.
 
 ```dotenv
 PROVIDER_ID=openai-compatible
@@ -30,12 +35,24 @@ Prefer HTTPS for remote endpoints.
 
 With no provider settings, the demo model echoes part of the prompt offline.
 With a configured provider, sending a message includes the completed turns
-from that chat. The app does not attach project files or register file tools.
-Chats, drafts, and project registrations live in memory until the window closes.
+from that chat. In a project, select **Enable file tools** to let the model
+request a workspace file read. Each request shows the target paths and the
+provider destination. Choose **Allow once** or **Deny**. **Stop** cancels a
+pending request.
+
+Approved reads can store file contents in the local conversation history.
+Later requests include conversation text and omit raw tool results.
+Chats, drafts, and project folders are saved to
+`$XDG_DATA_HOME/loccle-desktop/workspace.json`, or
+`~/.local/share/loccle-desktop/workspace.json` by default on Linux. The app
+restores the last selected conversation. Only one instance can write the local
+workspace at a time.
 
 - Choose **New chat** for a standalone conversation.
 - Choose **Add Folder** to register a project and start its first conversation.
   Click the folder row to start another conversation in the same project.
+- Use **Search conversations** to filter chats by message text or project path.
+  If a folder has moved, open one of its conversations and choose **Reconnect**.
 - Press **Enter** to send a message or **Shift + Enter** to insert a line break.
 - Select **Stop** to cancel a response. One response can run at a time.
   If you switch chats, **View active chat** takes you back to the running one.
@@ -52,4 +69,11 @@ Run the native window test separately in a Linux desktop session.
 
 ```sh
 cargo test --locked streaming_stays_in_the_original_chat -- --ignored
+```
+
+To send one test prompt to the provider configured in the environment or
+`.env`, run the opt-in test. It uses no saved chat history or project files.
+
+```sh
+cargo test --locked configured_provider_smoke -- --ignored
 ```

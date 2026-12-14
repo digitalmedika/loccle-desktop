@@ -4130,7 +4130,12 @@ dependencies = [
  "futures",
  "gpui-kit",
  "loccle",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

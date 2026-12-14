@@ -1,14 +1,21 @@
 use std::path::PathBuf;
 
+use crate::storage::Storage;
 use gpui_kit::{
-    component::input::{InputEvent, Textarea, TextareaState},
+    base::Disableable,
+    component::{
+        button::{Button, ButtonVariants},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    },
     prelude::FluentBuilder as _,
     *,
 };
+use loccle::{AgentMessage, AgentMessagePart, AgentMessageRole};
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::provider::Provider;
-use crate::runtime::{self, Update};
+use crate::provider::{Profile, Provider};
+use crate::runtime::{self, Approval, Update};
 
 const INK: u32 = 0x242532;
 const MUTED: u32 = 0x6b7081;
@@ -32,19 +39,103 @@ fn column() -> Div {
     div().flex().flex_col()
 }
 
+#[derive(Serialize, Deserialize)]
 struct Turn {
-    prompt: String,
-    answer: String,
-    notice: Option<String>,
+    messages: Vec<AgentMessage>,
+    status: TurnStatus,
+    #[serde(skip)]
+    streaming: String,
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize)]
+enum TurnStatus {
+    Running,
+    Complete,
+    Incomplete(String),
+}
+
+impl Turn {
+    fn prompt(&self) -> String {
+        self.messages
+            .first()
+            .map(AgentMessage::text)
+            .unwrap_or_default()
+    }
+
+    fn answer(&self) -> String {
+        if matches!(self.status, TurnStatus::Running) {
+            return self.streaming.clone();
+        }
+        self.messages
+            .iter()
+            .filter(|m| m.role == AgentMessageRole::Assistant)
+            .map(AgentMessage::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn model_history(&self) -> Vec<AgentMessage> {
+        if !self
+            .messages
+            .iter()
+            .any(|message| message.role == AgentMessageRole::Tool)
+        {
+            return self.messages.clone();
+        }
+        self.messages
+            .iter()
+            .filter_map(|message| {
+                if message.role == AgentMessageRole::Tool {
+                    return None;
+                }
+                let content = message.text();
+                (!content.is_empty())
+                    .then(|| AgentMessage::new(message.role, vec![AgentMessagePart::text(content)]))
+            })
+            .collect()
+    }
+
+    fn interrupt(&mut self, notice: String) {
+        let partial = std::mem::take(&mut self.streaming);
+        if !partial.is_empty() {
+            self.messages.push(AgentMessage::new(
+                AgentMessageRole::Assistant,
+                vec![AgentMessagePart::text(partial)],
+            ));
+        }
+        self.status = TurnStatus::Incomplete(notice);
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct Chat {
-    history: Vec<loccle::AgentMessage>,
     project: Option<PathBuf>,
     turns: Vec<Turn>,
     draft: String,
+    #[serde(skip)]
     scroll: ScrollHandle,
+    #[serde(skip)]
+    file_tools: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Workspace {
+    version: u32,
+    #[serde(default)]
+    profile: Option<Profile>,
+    chats: Vec<Chat>,
+    active: usize,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            profile: None,
+            chats: vec![Chat::default()],
+            active: 0,
+        }
+    }
 }
 
 impl Chat {
@@ -52,7 +143,7 @@ impl Chat {
         self.turns
             .first()
             .map(|t| {
-                t.prompt
+                t.prompt()
                     .lines()
                     .next()
                     .unwrap_or_default()
@@ -67,10 +158,50 @@ impl Chat {
 struct Run {
     chat: usize,
     stop: Option<oneshot::Sender<()>>,
+    approval: Option<Approval>,
+}
+
+struct ProviderForm {
+    id: Entity<InputState>,
+    model: Entity<InputState>,
+    base_url: Entity<InputState>,
+    key: Entity<InputState>,
+    error: Option<&'static str>,
+}
+
+impl ProviderForm {
+    fn new(window: &mut Window, cx: &mut App, profile: Option<&Profile>) -> Self {
+        let id = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(profile.map_or("openai-compatible", |p| &p.id))
+        });
+        let model = cx
+            .new(|cx| InputState::new(window, cx).default_value(profile.map_or("", |p| &p.model)));
+        let base_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://provider.example/v1")
+                .default_value(profile.map_or("", |p| &p.base_url))
+        });
+        let key = cx.new(|cx| InputState::new(window, cx).masked(true));
+        Self {
+            id,
+            model,
+            base_url,
+            key,
+            error: None,
+        }
+    }
 }
 
 pub struct Desktop {
     provider: Provider,
+    environment: Provider,
+    profile: Option<Profile>,
+    settings: Option<ProviderForm>,
+    storage: Option<Storage>,
+    storage_error: Option<String>,
+    draft_save: Option<Task<()>>,
+    search: Entity<InputState>,
     chats: Vec<Chat>,
     active: usize,
     run: Option<Run>,
@@ -80,38 +211,183 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, provider: Provider) -> Self {
+        let (storage, workspace, storage_error) = match Storage::open().and_then(|storage| {
+            let workspace: Workspace = storage.load()?.unwrap_or_default();
+            if workspace.version != 1 || workspace.active >= workspace.chats.len() {
+                return Err(std::io::Error::other("Unsupported or invalid workspace"));
+            }
+            Ok((storage, workspace))
+        }) {
+            Ok((storage, workspace)) => (Some(storage), workspace, None),
+            Err(error) => (
+                None,
+                Workspace::default(),
+                Some(format!("History storage unavailable. {error}")),
+            ),
+        };
+        Self::with_workspace(window, cx, provider, workspace, storage, storage_error)
+    }
+
+    fn with_workspace(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        provider: Provider,
+        mut workspace: Workspace,
+        storage: Option<Storage>,
+        storage_error: Option<String>,
+    ) -> Self {
+        for chat in &mut workspace.chats {
+            for turn in &mut chat.turns {
+                if matches!(turn.status, TurnStatus::Running) {
+                    turn.interrupt("Interrupted by application shutdown".into());
+                }
+            }
+        }
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
+        cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Ask Loccle anything…")
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
         });
-        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.send(window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                InputEvent::Change => {
+                    this.chats[this.active].draft = this.input.read(cx).value().to_string();
+                    this.draft_save = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(400))
+                            .await;
+                        let _ = this.update(cx, |this, cx| this.save(cx));
+                    }));
+                }
+                _ => {}
+            },
+        )
         .detach();
-        input.update(cx, |state, cx| state.focus(window, cx));
+        input.update(cx, |state, cx| {
+            state.set_value(workspace.chats[workspace.active].draft.clone(), window, cx);
+            state.focus(window, cx);
+        });
+        let desktop = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = desktop.update(cx, |this, cx| this.save(cx));
+            true
+        });
+        let environment = provider;
+        let provider = workspace.profile.as_ref().map_or_else(
+            || environment.clone(),
+            |p| match Profile::new(&p.id, &p.model, &p.base_url) {
+                Ok(profile) => environment.with_profile(profile, None),
+                Err(error) => Provider::Invalid(error),
+            },
+        );
         Self {
             provider,
-            chats: vec![Chat::default()],
-            active: 0,
+            environment,
+            profile: workspace.profile,
+            settings: None,
+            storage,
+            storage_error,
+            draft_save: None,
+            search,
+            chats: workspace.chats,
+            active: workspace.active,
             run: None,
             input,
             error: None,
         }
     }
 
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            version: u32,
+            profile: &'a Option<Profile>,
+            chats: &'a [Chat],
+            active: usize,
+        }
+        self.storage_error = storage
+            .save(&Snapshot {
+                version: 1,
+                profile: &self.profile,
+                chats: &self.chats,
+                active: self.active,
+            })
+            .err()
+            .map(|e| format!("Could not save history. {e}"));
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = Some(ProviderForm::new(window, cx, self.provider.profile()));
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = None;
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn save_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.settings.as_mut() else {
+            return;
+        };
+        let profile = match Profile::new(
+            &form.id.read(cx).value(),
+            &form.model.read(cx).value(),
+            &form.base_url.read(cx).value(),
+        ) {
+            Ok(profile) => profile,
+            Err(error) => {
+                form.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let key = form.key.read(cx).value().trim().to_owned();
+        let fallback = if self
+            .provider
+            .profile()
+            .is_some_and(|p| p.same_endpoint(&profile))
+        {
+            &self.provider
+        } else {
+            &self.environment
+        };
+        self.provider = fallback.with_profile(profile.clone(), (!key.is_empty()).then_some(key));
+        self.profile = Some(profile);
+        self.close_settings(window, cx);
+        self.save(cx);
+    }
+
+    fn use_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.provider = self.environment.clone();
+        self.profile = None;
+        self.close_settings(window, cx);
+        self.save(cx);
+    }
+
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats[self.active].draft = self.input.read(cx).value().to_string();
         self.active = index;
+        self.settings = None;
         self.error = None;
-        let draft = std::mem::take(&mut self.chats[index].draft);
+        let draft = self.chats[index].draft.clone();
         self.input.update(cx, |input, cx| {
             input.set_value(draft, window, cx);
             input.focus(window, cx);
         });
+        self.save(cx);
         cx.notify();
     }
 
@@ -123,12 +399,24 @@ impl Desktop {
         self.select(self.chats.len() - 1, window, cx);
     }
 
-    fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_folder(
+        &mut self,
+        reconnect: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Add Folder".into()),
+            prompt: Some(
+                if reconnect.is_some() {
+                    "Reconnect Project"
+                } else {
+                    "Add Folder"
+                }
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = match paths.await {
@@ -147,6 +435,32 @@ impl Desktop {
             };
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(root) => {
+                    if root.to_str().is_none() {
+                        this.error = Some("Choose a folder with a valid UTF-8 path.".into());
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(previous) = reconnect {
+                        if previous != root
+                            && this
+                                .chats
+                                .iter()
+                                .any(|chat| chat.project.as_ref() == Some(&root))
+                        {
+                            this.error = Some("That folder belongs to another project.".into());
+                            cx.notify();
+                            return;
+                        }
+                        for chat in &mut this.chats {
+                            if chat.project.as_ref() == Some(&previous) {
+                                chat.project = Some(root.clone());
+                            }
+                        }
+                        this.error = None;
+                        this.save(cx);
+                        cx.notify();
+                        return;
+                    }
                     if let Some(id) = this
                         .chats
                         .iter()
@@ -168,7 +482,7 @@ impl Desktop {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.input.read(cx).value().trim().to_owned();
-        if prompt.is_empty() || self.run.is_some() {
+        if prompt.is_empty() || self.run.is_some() || self.settings.is_some() {
             return;
         }
         let id = self.active;
@@ -178,8 +492,16 @@ impl Desktop {
             cx.notify();
             return;
         }
+        let history: Vec<_> = chat
+            .turns
+            .iter()
+            .filter(|turn| matches!(turn.status, TurnStatus::Complete))
+            .flat_map(Turn::model_history)
+            .collect();
+        let history_len = history.len();
+        let project = chat.project.clone().filter(|_| chat.file_tools);
         let (stop, events) =
-            match runtime::start(self.provider.clone(), chat.history.clone(), prompt.clone()) {
+            match runtime::start(self.provider.clone(), history, prompt.clone(), project) {
                 Ok(pair) => pair,
                 Err(e) => {
                     self.error = Some(e.to_string());
@@ -191,13 +513,16 @@ impl Desktop {
         self.run = Some(Run {
             chat: id,
             stop: Some(stop),
+            approval: None,
         });
         chat.turns.push(Turn {
-            prompt,
-            answer: String::new(),
-            notice: None,
+            messages: vec![AgentMessage::user(prompt)],
+            status: TurnStatus::Running,
+            streaming: String::new(),
         });
         chat.scroll.scroll_to_bottom();
+        chat.draft.clear();
+        self.save(cx);
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -209,21 +534,33 @@ impl Desktop {
                     .recv()
                     .await
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
-                let done = !matches!(event, Update::Text(_));
+                let done = matches!(&event, Update::Done(_) | Update::Stopped | Update::Error(_));
                 if this
                     .update(cx, |this, cx| {
                         let chat = &mut this.chats[id];
                         let turn = chat.turns.last_mut().unwrap();
                         match event {
-                            Update::Text(s) => turn.answer.push_str(&s),
-                            Update::Stopped => turn.notice = Some("Stopped".into()),
-                            Update::Error(e) => turn.notice = Some(e),
-                            Update::Done(history) => chat.history = history,
-                        }
-                        if done {
-                            this.run = None;
+                            Update::Text(s) => turn.streaming.push_str(&s),
+                            Update::Approval(approval) => {
+                                if let Some(run) =
+                                    this.run.as_mut().filter(|run| run.stop.is_some())
+                                {
+                                    run.approval = Some(approval);
+                                }
+                            }
+                            Update::Stopped => turn.interrupt("Stopped".into()),
+                            Update::Error(e) => turn.interrupt(e),
+                            Update::Done(history) => {
+                                turn.messages = history.into_iter().skip(history_len).collect();
+                                turn.streaming.clear();
+                                turn.status = TurnStatus::Complete;
+                            }
                         }
                         chat.scroll.scroll_to_bottom();
+                        if done {
+                            this.run = None;
+                            this.save(cx);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -259,6 +596,18 @@ impl Desktop {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let matches = |chat: &Chat| {
+            query.is_empty()
+                || chat
+                    .project
+                    .as_ref()
+                    .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(&query))
+                || chat.turns.iter().any(|turn| {
+                    turn.prompt().to_lowercase().contains(&query)
+                        || turn.answer().to_lowercase().contains(&query)
+                })
+        };
         let section = |name: &'static str| {
             div()
                 .px_3()
@@ -276,7 +625,7 @@ impl Desktop {
             .gap_1()
             .child(section("CHAT"));
         for (i, chat) in self.chats.iter().enumerate().rev() {
-            if chat.project.is_none() {
+            if chat.project.is_none() && matches(chat) {
                 list = list.child(self.chat_row(i, cx));
             }
         }
@@ -290,12 +639,17 @@ impl Desktop {
                 .hover(|e| e.bg(rgb(PALE)))
                 .child(icon("folder-plus", ACCENT, 16.))
                 .child("Add Folder")
-                .on_click(cx.listener(|this, _, window, cx| this.add_folder(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.pick_folder(None, window, cx))),
         );
         let mut roots = std::collections::HashSet::new();
         for (i, chat) in self.chats.iter().enumerate() {
             let Some(path) = &chat.project else { continue };
-            if !roots.insert(path) {
+            if !roots.insert(path)
+                || !self
+                    .chats
+                    .iter()
+                    .any(|chat| chat.project.as_ref() == Some(path) && matches(chat))
+            {
                 continue;
             }
             let root = path.clone();
@@ -326,7 +680,7 @@ impl Desktop {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, c)| c.project.as_ref() == Some(path))
+                .filter(|(_, c)| c.project.as_ref() == Some(path) && matches(c))
             {
                 list = list.child(div().pl_4().child(self.chat_row(id, cx)));
             }
@@ -364,22 +718,141 @@ impl Desktop {
                     .child("New chat")
                     .on_click(cx.listener(|this, _, window, cx| this.new_chat(None, window, cx))),
             )
-            .child(list)
+            .child(
+                div()
+                    .mt_3()
+                    .child(Input::new(&self.search).aria_label("Search conversations")),
+            )
+            .child(list.when(
+                !query.is_empty() && !self.chats.iter().any(matches),
+                |list| {
+                    list.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("No matching conversations"),
+                    )
+                },
+            ))
+            .child(
+                Button::new("settings")
+                    .label("Provider settings")
+                    .ghost()
+                    .disabled(self.run.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+            .when_some(self.storage_error.clone(), |sidebar, error| {
+                sidebar.child(div().p_2().text_xs().text_color(rgb(0xac3640)).child(error))
+            })
+    }
+
+    fn settings_panel(&self, form: &ProviderForm, cx: &Context<Self>) -> impl IntoElement {
+        fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+            column()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(Input::new(input).aria_label(label))
+        }
+        column().id("provider-settings").flex_1().min_w_0().overflow_y_scroll().p_8()
+            .child(column().w_full().max_w(px(540.)).gap_4()
+                .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Provider settings"))
+                .child(field("Provider ID", &form.id))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(loccle::llms::SUPPORTED_PROVIDERS.join(" · ")))
+                .child(field("API base URL", &form.base_url))
+                .child(field("Model ID", &form.model))
+                .child(field("API key for this launch", &form.key))
+                .child(div().text_xs().text_color(rgb(MUTED))
+                    .child("Leave the key blank to use an existing key for this provider and URL. Set it in the environment or .env to keep it across launches."))
+                .when_some(form.error, |panel, error| panel.child(div().text_color(rgb(0xac3640)).child(error)))
+                .child(row()
+                    .child(Button::new("save-provider").primary().label("Save")
+                        .on_click(cx.listener(|view, _, window, cx| view.save_provider(window, cx))))
+                    .child(Button::new("cancel-settings").label("Cancel")
+                        .on_click(cx.listener(|view, _, window, cx| view.close_settings(window, cx))))
+                    .child(Button::new("use-environment").ghost().label("Use environment")
+                        .on_click(cx.listener(|view, _, window, cx| view.use_environment(window, cx))))))
+    }
+
+    fn approval_panel(&self, approval: &Approval, cx: &Context<Self>) -> impl IntoElement {
+        let details = serde_json::to_string_pretty(&approval.request.input).unwrap_or_default();
+        let root = self.chats[self.active]
+            .project
+            .as_deref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        column()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .bg(rgb(PALE))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Read project files?"),
+            )
+            .child(div().child(format!("Folder: {root}")))
+            .child(div().child(format!(
+                "The requested contents will be sent to {}.",
+                self.provider.destination()
+            )))
+            .child(
+                div()
+                    .id("tool-arguments")
+                    .max_h(px(135.))
+                    .overflow_y_scroll()
+                    .bg(white())
+                    .rounded_md()
+                    .p_2()
+                    .child(
+                        column().children(details.lines().map(|line| div().child(line.to_owned()))),
+                    ),
+            )
             .child(
                 row()
-                    .p_3()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(icon("monitor", MUTED, 15.))
-                    .child("Session history · In memory"),
+                    .child(
+                        Button::new("allow-tool")
+                            .primary()
+                            .label("Allow once")
+                            .on_click(
+                                cx.listener(|view, _, _, cx| view.respond_to_approval(true, cx)),
+                            ),
+                    )
+                    .child(Button::new("deny-tool").label("Deny").on_click(
+                        cx.listener(|view, _, _, cx| view.respond_to_approval(false, cx)),
+                    )),
             )
+    }
+
+    fn respond_to_approval(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        if let Some(run) = self
+            .run
+            .as_mut()
+            .filter(|run| run.chat == self.active && run.stop.is_some())
+            && let Some(approval) = run.approval.take()
+        {
+            approval.respond(allowed);
+            cx.notify();
+        }
     }
 
     fn composer(&self, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.run.is_some();
         let other = self.run.as_ref().is_some_and(|run| run.chat != self.active);
+        let approval = self
+            .run
+            .as_ref()
+            .filter(|run| !other && run.stop.is_some())
+            .and_then(|run| run.approval.as_ref());
         let action = if other {
-            "View active chat"
+            if self.run.as_ref().is_some_and(|run| run.approval.is_some()) {
+                "Review tool request"
+            } else {
+                "View active chat"
+            }
         } else if busy {
             "Stop"
         } else {
@@ -392,6 +865,9 @@ impl Desktop {
             .pb_5()
             .gap_2()
             .flex_none()
+            .when_some(approval, |composer, approval| {
+                composer.child(self.approval_panel(approval, cx))
+            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_color(rgb(0xac3640)).child(e))
             })
@@ -417,7 +893,29 @@ impl Desktop {
                                     .text_color(rgb(MUTED))
                                     .text_sm()
                                     .child(icon("sparkles", ACCENT, 16.))
-                                    .child("General"),
+                                    .child("General")
+                                    .when(
+                                        self.chats[self.active].project.is_some()
+                                            && self.provider.profile().is_some()
+                                            && !busy,
+                                        |row| {
+                                            let enabled = self.chats[self.active].file_tools;
+                                            row.child(
+                                                Button::new("file-tools")
+                                                    .ghost()
+                                                    .label(if enabled {
+                                                        "File tools on"
+                                                    } else {
+                                                        "Enable file tools"
+                                                    })
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        let chat = &mut view.chats[view.active];
+                                                        chat.file_tools = !chat.file_tools;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 row()
@@ -442,6 +940,8 @@ impl Desktop {
                                                 this.select(id, window, cx);
                                             } else if let Some(stop) = run.stop.take() {
                                                 let _ = stop.send(());
+                                                run.approval = None;
+                                                cx.notify();
                                             }
                                         } else {
                                             this.send(window, cx);
@@ -462,6 +962,16 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(form) = &self.settings {
+            return div()
+                .size_full()
+                .flex()
+                .bg(white())
+                .text_color(rgb(INK))
+                .text_sm()
+                .child(self.sidebar(cx))
+                .child(self.settings_panel(form, cx));
+        }
         let chat = &self.chats[self.active];
         let title = chat
             .project
@@ -517,7 +1027,7 @@ impl Render for Desktop {
                                 .rounded_xl()
                                 .px_4()
                                 .py_3()
-                                .child(turn.prompt.clone()),
+                                .child(turn.prompt()),
                         ),
                     )
                     .child(
@@ -526,10 +1036,14 @@ impl Render for Desktop {
                             .child(icon("aperture", ACCENT, 20.))
                             .child("Loccle"),
                     )
-                    .child(turn.answer.clone())
-                    .when_some(turn.notice.clone(), |e, n| {
-                        e.child(div().text_sm().text_color(rgb(MUTED)).child(n))
-                    }),
+                    .child(turn.answer())
+                    .when_some(
+                        match &turn.status {
+                            TurnStatus::Incomplete(notice) => Some(notice.clone()),
+                            _ => None,
+                        },
+                        |e, n| e.child(div().text_sm().text_color(rgb(MUTED)).child(n)),
+                    ),
             );
         }
         div()
@@ -573,6 +1087,30 @@ impl Render for Desktop {
                                     .child(self.provider.label().to_owned()),
                             ),
                     )
+                    .when_some(
+                        chat.project.clone().filter(|path| !path.is_dir()),
+                        |pane, path| {
+                            pane.child(
+                                row()
+                                    .w_full()
+                                    .px_6()
+                                    .py_2()
+                                    .bg(rgb(PALE))
+                                    .flex_none()
+                                    .child(div().flex_1().child("Project folder is unavailable"))
+                                    .child(
+                                        div()
+                                            .id("reconnect")
+                                            .cursor_pointer()
+                                            .text_color(rgb(ACCENT))
+                                            .child("Reconnect")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.pick_folder(Some(path.clone()), window, cx);
+                                            })),
+                                    ),
+                            )
+                        },
+                    )
                     .child(body)
                     .child(self.composer(cx)),
             )
@@ -581,19 +1119,68 @@ impl Render for Desktop {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::Desktop;
+    use super::{Chat, Desktop, Storage, Turn, TurnStatus, Workspace};
     use gpui_kit::{AppContext, WindowOptions};
     use std::time::Duration;
 
     #[test]
+    fn workspace_restores_project_draft_and_sdk_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        let workspace = Workspace {
+            active: 1,
+            chats: vec![
+                Chat::default(),
+                Chat {
+                    project: Some(project.clone()),
+                    draft: "Draft for next time".into(),
+                    turns: vec![Turn {
+                        messages: vec![loccle::AgentMessage::user("First message")],
+                        status: TurnStatus::Running,
+                        streaming: "unsaved partial response".into(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        {
+            let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
+            storage.save(&workspace).unwrap();
+            assert!(Storage::in_directory(directory.path().to_owned()).is_err());
+        }
+        let reopened = Storage::in_directory(directory.path().to_owned()).unwrap();
+        let saved: Workspace = reopened.load().unwrap().unwrap();
+        assert_eq!(saved.active, 1);
+        assert!(saved.chats[0].project.is_none());
+        let chat = &saved.chats[1];
+        assert_eq!(chat.project.as_ref(), Some(&project));
+        assert_eq!(chat.draft, "Draft for next time");
+        assert_eq!(chat.turns[0].prompt(), "First message");
+        assert!(matches!(chat.turns[0].status, TurnStatus::Running));
+        assert!(chat.turns[0].streaming.is_empty());
+    }
+
+    #[test]
     #[ignore = "Requires a Linux desktop session"]
     fn streaming_stays_in_the_original_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
         gpui_kit::application()
             .with_assets(gpui_kit::assets::AllAssets)
-            .run(|cx| {
+            .run(move |cx| {
                 gpui_kit::init(cx);
                 let open = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| Desktop::new(window, cx, crate::provider::Provider::Demo))
+                    cx.new(|cx| {
+                        Desktop::with_workspace(
+                            window,
+                            cx,
+                            crate::provider::Provider::Demo,
+                            Default::default(),
+                            Some(storage),
+                            None,
+                        )
+                    })
                 });
                 cx.spawn(async move |cx| {
                     let (window, desktop) = open.await.unwrap();
@@ -619,8 +1206,46 @@ mod tests {
                         assert!(view.run.is_none());
                         assert_eq!(view.active, 1);
                         assert!(view.chats[1].turns.is_empty());
-                        assert!(view.chats[0].turns[0].answer.contains("Preview"));
+                        assert!(view.chats[0].turns[0].answer().contains("Preview"));
+                        let saved: Workspace =
+                            view.storage.as_ref().unwrap().load().unwrap().unwrap();
+                        assert_eq!(saved.active, 1);
+                        assert!(saved.chats[0].turns[0].answer().contains("Preview"));
+                        assert!(saved.chats[1].turns.is_empty());
                     });
+                    window
+                        .update(cx, |_, window, cx| {
+                            desktop.update(cx, |view, cx| {
+                                view.open_settings(window, cx);
+                                let form = view.settings.as_ref().unwrap();
+                                for (field, value) in [
+                                    (&form.model, "desktop-test-model"),
+                                    (&form.base_url, "https://provider.example/v1"),
+                                    (&form.key, "fixture-secret"),
+                                ] {
+                                    field
+                                        .update(cx, |field, cx| field.set_value(value, window, cx));
+                                }
+                                view.save_provider(window, cx);
+                                assert_eq!(view.provider.label(), "desktop-test-model");
+                                assert_eq!(
+                                    view.provider.config().unwrap().api_key.as_deref(),
+                                    Some("fixture-secret")
+                                );
+                                let on_disk = std::fs::read_to_string(
+                                    directory.path().join("workspace.json"),
+                                )
+                                .unwrap();
+                                assert!(on_disk.contains("desktop-test-model"));
+                                assert!(!on_disk.contains("fixture-secret"));
+                                view.use_environment(window, cx);
+                                assert_eq!(view.provider.label(), "Demo model");
+                                let saved: Workspace =
+                                    view.storage.as_ref().unwrap().load().unwrap().unwrap();
+                                assert!(saved.profile.is_none());
+                            });
+                        })
+                        .unwrap();
                     cx.update(|cx| cx.quit());
                 })
                 .detach();

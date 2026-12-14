@@ -1,6 +1,8 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use loccle::AgentConfig;
+use loccle::{AgentConfig, llms::SUPPORTED_PROVIDERS};
+use serde::{Deserialize, Serialize};
+use url::Url;
 
 #[derive(Clone, Default)]
 pub enum Provider {
@@ -11,10 +13,52 @@ pub enum Provider {
 }
 
 pub struct Settings {
-    id: String,
-    model: String,
-    base_url: String,
+    profile: Profile,
     key: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl Profile {
+    pub fn new(id: &str, model: &str, base_url: &str) -> Result<Self, &'static str> {
+        let id = id.trim();
+        let model = model.trim();
+        if !SUPPORTED_PROVIDERS.contains(&id) {
+            return Err("Enter a provider ID supported by Loccle.");
+        }
+        if model.is_empty() {
+            return Err("Enter a model ID.");
+        }
+        let url = Url::parse(base_url.trim()).map_err(|_| "Enter a valid API base URL.")?;
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            return Err("Use an HTTP or HTTPS API base URL.");
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("The API base URL cannot contain credentials, a query, or a fragment.");
+        }
+        let base_url = url.as_str().trim_end_matches('/');
+        if matches!(id, "openai-compatible" | "openai") && base_url.ends_with("/chat/completions") {
+            return Err("Enter the API base URL without /chat/completions.");
+        }
+        Ok(Self {
+            id: id.into(),
+            model: model.into(),
+            base_url: base_url.into(),
+        })
+    }
+
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.id == other.id && Url::parse(&self.base_url).ok() == Url::parse(&other.base_url).ok()
+    }
 }
 
 impl Provider {
@@ -54,18 +98,42 @@ impl Provider {
         let Some(base_url) = url else {
             return Self::Invalid("Set PROVIDER_BASE_URL in .env");
         };
-        Self::Configured(Arc::new(Settings {
-            id: id.unwrap_or_else(|| "openai-compatible".into()),
-            model,
-            base_url,
-            key,
-        }))
+        match Profile::new(
+            id.as_deref().unwrap_or("openai-compatible"),
+            &model,
+            &base_url,
+        ) {
+            Ok(profile) => Self::Configured(Arc::new(Settings { profile, key })),
+            Err(error) => Self::Invalid(error),
+        }
+    }
+
+    pub fn with_profile(&self, profile: Profile, key: Option<String>) -> Self {
+        let key = key.or_else(|| match self {
+            Self::Configured(settings) if settings.profile.same_endpoint(&profile) => {
+                settings.key.clone()
+            }
+            _ => None,
+        });
+        Self::Configured(Arc::new(Settings { profile, key }))
+    }
+
+    pub fn profile(&self) -> Option<&Profile> {
+        match self {
+            Self::Configured(settings) => Some(&settings.profile),
+            _ => None,
+        }
+    }
+
+    pub fn destination(&self) -> &str {
+        self.profile()
+            .map_or("Local demo", |profile| profile.base_url.as_str())
     }
 
     pub fn label(&self) -> &str {
         match self {
             Self::Demo => "Demo model",
-            Self::Configured(s) => &s.model,
+            Self::Configured(s) => &s.profile.model,
             Self::Invalid(_) => "Configuration error",
         }
     }
@@ -73,7 +141,7 @@ impl Provider {
     pub fn hint(&self) -> &'static str {
         match self {
             Self::Demo => "Send a message to try the local demo model.",
-            Self::Configured(s) if s.base_url.starts_with("http://") => {
+            Self::Configured(s) if s.profile.base_url.starts_with("http://") => {
                 "HTTP connection · Messages and credentials are sent unencrypted."
             }
             Self::Configured(_) => "Start a conversation with your configured model.",
@@ -89,9 +157,9 @@ impl Provider {
                 ..Default::default()
             }),
             Self::Configured(s) => Ok(AgentConfig {
-                provider_id: s.id.clone(),
-                model_id: s.model.clone(),
-                base_url: Some(s.base_url.clone()),
+                provider_id: s.profile.id.clone(),
+                model_id: s.profile.model.clone(),
+                base_url: Some(s.profile.base_url.clone()),
                 api_key: s.key.clone(),
                 ..Default::default()
             }),
@@ -103,6 +171,71 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Sends one short prompt to the configured provider"]
+    fn configured_provider_smoke() {
+        use crate::runtime::{Update, start};
+        let provider = Provider::load();
+        assert!(
+            matches!(provider, Provider::Configured(_)),
+            "Set provider configuration"
+        );
+        let (_stop, updates) =
+            start(provider, Vec::new(), "Reply with only OK.".into(), None).unwrap();
+        let mut text = String::new();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Text(delta) => text.push_str(&delta),
+                Update::Done(_) => break,
+                other => panic!("Unexpected update: {other:?}"),
+            }
+        }
+        assert!(!text.trim().is_empty(), "Provider returned no text");
+    }
+
+    #[test]
+    fn profile_does_not_transfer_credentials_to_another_endpoint() {
+        let environment = Provider::from_values(|name| match name {
+            "PROVIDER_MODEL" => Some("model".into()),
+            "PROVIDER_BASE_URL" => Some("https://example.test/v1".into()),
+            "PROVIDER_API_KEY" => Some("fixture-key".into()),
+            _ => None,
+        });
+        let same = Profile::new(
+            "openai-compatible",
+            "another-model",
+            "https://example.test/v1/",
+        )
+        .unwrap();
+        assert_eq!(
+            environment
+                .with_profile(same, None)
+                .config()
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some("fixture-key")
+        );
+        let other =
+            Profile::new("openai-compatible", "model", "https://example.test/another").unwrap();
+        assert!(
+            environment
+                .with_profile(other, None)
+                .config()
+                .unwrap()
+                .api_key
+                .is_none()
+        );
+        assert!(
+            Profile::new(
+                "openai-compatible",
+                "model",
+                "https://user:pass@example.test"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn missing_config_uses_demo_but_partial_config_reports_error() {
@@ -180,7 +313,7 @@ mod tests {
         });
         let mut history = vec![];
         for prompt in ["first question", "second question"] {
-            let (_stop, events) = start(provider.clone(), history, prompt.into()).unwrap();
+            let (_stop, events) = start(provider.clone(), history, prompt.into(), None).unwrap();
             let mut text = String::new();
             history = loop {
                 match events.recv_blocking().unwrap() {
