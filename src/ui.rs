@@ -1,4 +1,5 @@
 mod images;
+mod office;
 
 use std::path::PathBuf;
 
@@ -56,6 +57,10 @@ struct Turn {
     images: Vec<ImageFile>,
     #[serde(default)]
     remote_image: bool,
+    #[serde(default)]
+    office_skill: Option<Skill>,
+    #[serde(default)]
+    documents: Vec<crate::office::Output>,
     #[serde(skip)]
     streaming: String,
 }
@@ -127,6 +132,8 @@ struct Chat {
     draft: String,
     #[serde(default)]
     skill: Skill,
+    #[serde(default)]
+    document: Option<crate::office::Input>,
     #[serde(default)]
     image_size: ImageSize,
     #[serde(default)]
@@ -283,7 +290,8 @@ impl Desktop {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. }
-                    if this.chats[this.active].skill != Skill::AiImageEdit =>
+                    if this.chats[this.active].skill != Skill::AiImageEdit
+                        && !this.chats[this.active].skill.office() =>
                 {
                     this.send(window, cx);
                 }
@@ -542,7 +550,7 @@ impl Desktop {
         } else {
             None
         };
-        let store = if skill == Skill::General {
+        let store = if skill == Skill::General || skill.office() {
             None
         } else {
             let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
@@ -552,7 +560,31 @@ impl Desktop {
             };
             Some(store)
         };
-        let (worker, history_len) = if remote_image {
+        let (worker, history_len) = if skill.office() {
+            let Some(input) = chat
+                .document
+                .clone()
+                .filter(|i| i.excel == (skill == Skill::Excel) && self.importing.is_none())
+            else {
+                self.error = Some("Attach a matching document before sending.".into());
+                cx.notify();
+                return;
+            };
+            let Some(store) = self.storage.as_ref().map(Storage::office) else {
+                self.error = Some("Office needs workspace storage.".into());
+                cx.notify();
+                return;
+            };
+            (
+                runtime::start(
+                    self.provider.clone(),
+                    vec![],
+                    prompt.clone(),
+                    RunTools::Office(crate::office::Job { input, store }),
+                ),
+                1, // Omit the preview message injected by the Office tool.
+            )
+        } else if remote_image {
             let provider = match &self.image_provider {
                 Ok(provider) => provider.clone(),
                 Err(error) => {
@@ -580,7 +612,11 @@ impl Desktop {
             let history: Vec<_> = chat
                 .turns
                 .iter()
-                .filter(|turn| matches!(turn.status, TurnStatus::Complete) && !turn.remote_image)
+                .filter(|turn| {
+                    matches!(turn.status, TurnStatus::Complete)
+                        && !turn.remote_image
+                        && turn.office_skill.is_none()
+                })
                 .flat_map(Turn::model_history)
                 .collect();
             let len = history.len();
@@ -610,6 +646,8 @@ impl Desktop {
             attachment,
             images: Vec::new(),
             remote_image,
+            office_skill: skill.office().then_some(skill),
+            documents: vec![],
             streaming: String::new(),
         });
         chat.scroll.scroll_to_bottom();
@@ -627,7 +665,7 @@ impl Desktop {
                     .recv()
                     .await
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
-                let image_ready = matches!(&event, Update::Image(_));
+                let artifact_ready = matches!(&event, Update::Image(_) | Update::Office(_));
                 let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
                     .update(cx, |this, cx| {
@@ -645,6 +683,14 @@ impl Desktop {
                                     this.run.as_mut().filter(|run| run.stop.is_some())
                                 {
                                     run.approval = Some(approval);
+                                }
+                            }
+                            Update::Office(output) => {
+                                if this.run.as_ref().is_some_and(|run|run.stop.is_some()) && let Some(storage)=&this.storage {
+                                    match output.keep(&storage.office()){
+                                        Ok(file)=>turn.documents.push(file),
+                                        Err(e)=>chat.artifact_notice=Some(format!("Could not store document. {e}")),
+                                    }
                                 }
                             }
                             Update::Image(output) => {
@@ -678,7 +724,7 @@ impl Desktop {
                         if done {
                             this.run = None;
                         }
-                        if done || image_ready {
+                        if done || artifact_ready {
                             this.save(cx);
                         }
                         cx.notify();
@@ -981,6 +1027,7 @@ impl Desktop {
             match chat.skill {
                 Skill::GenerateImage => "Generate",
                 Skill::AiImageEdit => "Upload & edit",
+                Skill::Excel | Skill::Word => "Send preview",
                 _ => "Send",
             }
         };
@@ -1065,6 +1112,9 @@ impl Desktop {
                     .when(chat.skill.needs_attachment() && !busy, |composer| {
                         composer.child(self.attachment_controls(chat, cx))
                     })
+                    .when(chat.skill.office() && !busy, |composer| {
+                        composer.child(self.office_controls(chat, cx))
+                    })
                     .when(chat.skill.uses_image_provider() && !busy, |composer| {
                         composer.child(self.media_controls(chat, cx))
                     })
@@ -1132,7 +1182,9 @@ impl Desktop {
                     ),
             )
             .child(div().text_center().text_xs().text_color(rgb(MUTED)).child(
-                if chat.skill == Skill::AiImageEdit {
+                if chat.skill.office() {
+                    "Send preview shares the text above and your prompt with the chat provider"
+                } else if chat.skill == Skill::AiImageEdit {
                     "Choose Upload & edit to send the selected image"
                 } else {
                     "Enter to send   ·   Shift + Enter for a new line"
@@ -1203,7 +1255,7 @@ impl Render for Desktop {
                         .child(div().text_color(rgb(MUTED)).child(hint)),
                 );
         }
-        for turn in &chat.turns {
+        for (index, turn) in chat.turns.iter().enumerate() {
             body = body.child(
                 column()
                     .w_full()
@@ -1230,6 +1282,17 @@ impl Render for Desktop {
                             .child("Loccle"),
                     )
                     .child(turn.answer())
+                    .when(
+                        turn.office_skill == Some(Skill::Excel)
+                            && matches!(turn.status, TurnStatus::Complete)
+                            && !turn.answer().trim().is_empty(),
+                        |card| card.child(self.report_button(index, cx)),
+                    )
+                    .children(
+                        turn.documents
+                            .iter()
+                            .map(|output| self.document_card(output, cx)),
+                    )
                     .children(turn.images.iter().map(|image| {
                         self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
                     }))
@@ -1336,6 +1399,8 @@ mod tests {
                         attachment: None,
                         images: Vec::new(),
                         remote_image: false,
+                        office_skill: None,
+                        documents: vec![],
                         streaming: "unsaved partial response".into(),
                     }],
                     ..Default::default()
@@ -1489,6 +1554,8 @@ mod tests {
                             attachment: Some(input),
                             images: vec![output],
                             remote_image: false,
+                            office_skill: None,
+                            documents: vec![],
                             streaming: String::new(),
                         });
                         view.save(cx);
@@ -1496,6 +1563,17 @@ mod tests {
                             view.storage.as_ref().unwrap().load().unwrap().unwrap();
                         assert_eq!(saved.chats[1].turns[0].images[0].width, 80);
                         assert!(saved.chats[0].turns[0].images.is_empty());
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    desktop.update(cx, |view, cx| {
+                        let chat = &mut view.chats[view.active];
+                        chat.skill = crate::skills::Skill::Word;
+                        chat.document =
+                            Some(crate::office::Input::report("Synthetic summary".into()));
+                        view.save(cx);
+                        cx.notify();
                     });
                     cx.background_executor()
                         .timer(Duration::from_millis(250))

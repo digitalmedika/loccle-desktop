@@ -273,39 +273,53 @@ impl ImageStore {
         destination: &Path,
         project: Option<&Path>,
     ) -> Result<(), BoxError> {
-        let name = destination.file_name().ok_or("Enter a file name.")?;
-        let directory = destination
-            .parent()
-            .ok_or("Choose a destination folder.")?
-            .canonicalize()?;
-        if let Some(root) = project
-            && !directory.starts_with(root.canonicalize()?)
-        {
-            return Err("Save project results inside the registered folder.".into());
+        export_copy(
+            &self.path(file),
+            file.format.extension(),
+            destination,
+            project,
+        )
+    }
+}
+
+pub(crate) fn export_copy(
+    source: &Path,
+    expected_extension: &str,
+    destination: &Path,
+    project: Option<&Path>,
+) -> Result<(), BoxError> {
+    let name = destination.file_name().ok_or("Enter a file name.")?;
+    let directory = destination
+        .parent()
+        .ok_or("Choose a destination folder.")?
+        .canonicalize()?;
+    if let Some(root) = project
+        && !directory.starts_with(root.canonicalize()?)
+    {
+        return Err("Save project results inside the registered folder.".into());
+    }
+    let destination = directory.join(name);
+
+    if !destination
+        .extension()
+        .and_then(|part| part.to_str())
+        .is_some_and(|actual| {
+            actual.eq_ignore_ascii_case(expected_extension)
+                || expected_extension == "jpg" && actual.eq_ignore_ascii_case("jpeg")
+        })
+    {
+        return Err(format!("Use the .{expected_extension} extension for this result.").into());
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    io::copy(&mut File::open(source)?, staged.as_file_mut())?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    match staged.persist_noclobber(destination) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            Err("That file already exists. Choose a new name.".into())
         }
-        let destination = directory.join(name);
-        let expected_extension = file.format.extension();
-        if !destination
-            .extension()
-            .and_then(|part| part.to_str())
-            .is_some_and(|actual| {
-                actual.eq_ignore_ascii_case(expected_extension)
-                    || expected_extension == "jpg" && actual.eq_ignore_ascii_case("jpeg")
-            })
-        {
-            return Err(format!("Use the .{expected_extension} extension for this result.").into());
-        }
-        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-        io::copy(&mut File::open(self.path(file))?, staged.as_file_mut())?;
-        staged.flush()?;
-        staged.as_file().sync_all()?;
-        match staged.persist_noclobber(destination) {
-            Ok(_) => Ok(()),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                Err("That file already exists. Choose a new name.".into())
-            }
-            Err(error) => Err(error.into()),
-        }
+        Err(error) => Err(error.into()),
     }
 }
 

@@ -56,6 +56,7 @@ pub enum Update {
     Done(Vec<AgentMessage>),
     Approval(Approval),
     Image(PendingImage),
+    Office(crate::office::Pending),
     MediaDone(PendingImage),
     Progress(&'static str),
     Stopped,
@@ -85,6 +86,7 @@ pub enum RunTools {
     None,
     Project(PathBuf),
     Image(ImageJob),
+    Office(crate::office::Job),
 }
 
 fn configure_image(
@@ -149,9 +151,9 @@ pub fn start(
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
     let tools = match tools {
-        RunTools::Image(_) if provider.profile().is_none() => {
+        RunTools::Office(_) | RunTools::Image(_) if provider.profile().is_none() => {
             return Err(std::io::Error::other(
-                "Configure a model with tool calling to use Edit Image.",
+                "Configure a model with tool calling to use this skill.",
             ));
         }
         RunTools::Project(_) if provider.profile().is_none() => RunTools::None,
@@ -225,6 +227,7 @@ fn run(
     match tools {
         RunTools::None => {}
         RunTools::Image(job) => configure_image(&mut config, job, tx.clone())?,
+        RunTools::Office(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Project(root) => {
             config.cwd = Some(root);
             config.tools.push(loccle::core::read_files_tool().arced());

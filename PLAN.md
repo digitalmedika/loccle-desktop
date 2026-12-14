@@ -116,8 +116,8 @@ when relevant to the selected task.
 | Edit Image | Crop, resize, pad, convert formats, then edit from a prompt | Rust `image` for local operations and an AI image editing adapter for semantic changes | Compare versions, verify dimensions and format, and preserve the source |
 | Generate Image | Create an image from a prompt, aspect ratio, and size | Image provider adapter configured independently from the chat model | The PNG or JPEG decodes, reopens, and exports successfully |
 | Motion | Arrange images, text, and transitions on a timeline with explicit timing | Structured scene data, local frame rendering, and FFmpeg encoding | Play a preview and export MP4 or GIF at the requested duration and resolution |
-| Excel | Open `.xlsx`, inspect ranges, and edit selected values, formulas, and formatting | Local worker with typed requests, initially evaluating `openpyxl` | Show changed cells, reopen the workbook, and verify untouched sheets and formulas |
-| Word | Open `.docx` and revise paragraphs, headings, and tables | Local worker with typed requests, initially evaluating `python-docx` | Review text changes, reopen the document, and verify unrelated styles, images, and tables |
+| Excel | Open `.xlsx`, inspect ranges, and edit selected values, formulas, and formatting | Local OOXML worker. Formula and formatting edits remain follow-up work | Show changed cells, reopen the workbook, and verify untouched sheets and formulas |
+| Word | Open `.docx` and revise paragraphs, headings, and tables | Local OOXML worker for single-run text. Rich text and structural edits remain follow-up work | Review text changes, reopen the document, and verify unrelated styles, images, and tables |
 | Coding | Understand a repository, propose patches, and run tests | SDK tools `read_files`, `search_codebase`, `apply_patch`, and `run_commands` | Review diffs before writing and display verification results in the project conversation |
 
 **Initial product assumptions.** Motion covers motion graphics built from
@@ -217,7 +217,7 @@ Tokio worker ───── session controller ──────────�
   command and working directory before execution. The working directory
   alone cannot restrict the OS resources a command can access. Enable Git
   checkpoints only where available and appropriate.
-- Launch configured Office and FFmpeg workers with validated arguments,
+- Run bounded native Office tasks and launch FFmpeg with validated arguments,
   size limits, and timeouts. Keep model-generated scripts out of the execution
   path. Inspect files in a staging directory before making them available.
 - Configure chat models and media services separately. Use the OS keyring for
@@ -248,7 +248,7 @@ design. All skills in section 3 are part of the product roadmap.
 | [x] 1 · Chat and Projects | Add provider settings, persistent sessions, Add Folder, navigation, history, search, and approvals. | Chat starts immediately. Projects require a folder. Two folders stay isolated. Restart restores lists and history. |
 | [x] 2 · Skills and attachments | Build the registry, imports, output IDs, local Edit Image operations, preview panel, and export. | The 1080 × 1080 example works in both contexts. The original hash is unchanged. The output reopens after restart. |
 | [x] 3 · AI images | Integrate one provider for generation and editing. Handle progress, errors, and cancellation. | Generate an image, revise it with a prompt, and compare versions. A timeout never causes a duplicate submission. |
-| [ ] 4 · Excel and Word | Test candidate libraries on representative files. Integrate workers and change previews. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |
+| [x] 4 · Excel and Word | Use a bounded local OOXML worker for existing cell values, simple paragraphs and new reports. Review text changes before export. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |
 | [ ] 5 · Motion | Implement a simple timeline, rendering, preview, export, and cancellation. | Two images and a title produce a playable five-second clip. Stop removes partial files. |
 | [ ] 6 · Coding | Add project tools, diffs, patch and command approvals, and optional checkpoints. | Rejecting a patch leaves files unchanged. Approving it applies the reviewed changes and shows test results. |
 | [ ] 7 · Distribution | Package for Linux first. Check dependencies, migrations, recovery, keyboard access, and small windows. | A clean installation opens Chat. Missing dependencies show specific guidance and leave unrelated skills available. |
@@ -276,8 +276,8 @@ design. All skills in section 3 are part of the product roadmap.
 - **Image provider** — The first adapter supports GPT Image-compatible
   generation and edits with inline PNG responses. A deployed provider still
   needs its own endpoint, model, and credentials.
-- **Office workers** — In phase 4, evaluate document fidelity, package size,
-  and runtime requirements. If Python is selected, plan to ship its runtime
-  with the app so users can open documents without configuring an environment.
+- **Office processing** — Use native Rust with `zip` and `roxmltree` to edit
+  targeted XML ranges and preserve unrelated package contents. No Python
+  runtime is required. Expand compatibility testing before adding rich edits.
 - **Platforms** — Use Linux for initial verification. Set macOS and Windows
   priorities before planning the next distribution packages.

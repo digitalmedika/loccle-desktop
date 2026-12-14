@@ -7,15 +7,23 @@ pub enum Skill {
     EditImage,
     GenerateImage,
     AiImageEdit,
+    Excel,
+    Word,
 }
 
 impl Skill {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::EditImage,
         Self::GenerateImage,
         Self::AiImageEdit,
+        Self::Excel,
+        Self::Word,
     ];
+
+    pub fn office(self) -> bool {
+        matches!(self, Self::Excel | Self::Word)
+    }
 
     pub fn needs_attachment(self) -> bool {
         matches!(self, Self::EditImage | Self::AiImageEdit)
@@ -31,6 +39,8 @@ impl Skill {
             Self::EditImage => "Edit Image",
             Self::GenerateImage => "Generate Image",
             Self::AiImageEdit => "AI Edit",
+            Self::Excel => "Excel",
+            Self::Word => "Word",
         }
     }
 }

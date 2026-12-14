@@ -100,6 +100,35 @@ and [image edits API](https://developers.openai.com/api/reference/resources/imag
 The image service receives the current prompt and, for edits, the selected
 attachment. Chat history and chat credentials stay out of these requests.
 
+## Excel and Word
+
+Excel and Word processing runs in native Rust. Users need neither Python nor LibreOffice.
+The chat model must support tool calls. Choose **Excel** or **Word** and
+attach a trusted macro-free file up to 12 MB. The worker reads a private
+snapshot. It rejects oversized archives, detected protection, embedded
+objects and external relationships. Use trusted inputs only. The parser
+runs in the app process with limits of 512 entries, 24 MB expanded data and 400,000 XML nodes per part.
+
+1. Review the text and destination in the composer. **Send preview** sends
+   the prompt and up to 120 entries or 10,000 characters of attachment text
+   to the chat provider. The original archive stays local. Use HTTPS for
+   sensitive information. Enter alone does not submit.
+2. For Excel, try “Change Sales!B2 to 87 and summarize the visible sales.”
+   Existing cells accept numbers and literal text. Formulas are read-only.
+   Cached results may remain stale until you recalculate in Excel.
+3. Choose **Use answer in Word** under an Excel response. Review the summary
+   and ask for a short report. Alternatively, attach a .docx and ask for a
+   change to a numbered paragraph, such as “Replace P2 with Approved.”
+   Simple paragraphs in headings or tables retain their existing styles.
+   Complex runs are read-only. New reports contain plain paragraphs.
+4. Review the before and after text. **Save copy as…** requires a new name
+   inside the registered folder for projects. Reattach the saved copy to
+   build on its changes. Each request starts from the current attachment.
+
+Office turns stay out of subsequent model history. The workspace stores
+snapshots, current previews, change lists, responses and output copies
+locally without encryption. Removing an attachment clears the selection.
+
 ## Verify
 
 ```sh
@@ -127,4 +156,19 @@ image locally.
 
 ```sh
 cargo test --locked configured_image_skill_smoke -- --ignored
+```
+
+
+The optional Office test sends synthetic sales data to the configured chat
+model and uses its response to create a Word report.
+
+```sh
+cargo test --locked configured_office_smoke -- --ignored
+```
+
+Developers with LibreOffice installed can independently check spreadsheet,
+document and report compatibility using a temporary LibreOffice profile.
+
+```sh
+cargo test --locked libreoffice_round_trip -- --ignored
 ```

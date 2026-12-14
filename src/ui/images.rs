@@ -7,6 +7,10 @@ pub(super) enum ImageSource {
     Clipboard(Vec<u8>),
 }
 
+pub(super) enum Export {
+    Image(ImageFile),
+    Office(uuid::Uuid, &'static str),
+}
 impl Desktop {
     pub(super) fn attach_image(
         &mut self,
@@ -81,7 +85,12 @@ impl Desktop {
         .detach();
     }
 
-    fn export_image(&mut self, image: ImageFile, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn export_file(
+        &mut self,
+        file: Export,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.exporting {
             return;
         }
@@ -94,7 +103,12 @@ impl Desktop {
             .clone()
             .or_else(std::env::home_dir)
             .unwrap_or_else(|| ".".into());
-        let choice = cx.prompt_for_new_path(&directory, Some(&image.name));
+        let office = self.storage.as_ref().unwrap().office();
+        let name = match &file {
+            Export::Image(image) => image.name.clone(),
+            Export::Office(_, ext) => format!("edited.{ext}"),
+        };
+        let choice = cx.prompt_for_new_path(&directory, Some(&name));
         self.exporting = true;
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
@@ -102,10 +116,19 @@ impl Desktop {
                 Ok(Ok(Some(path))) => {
                     cx.background_executor()
                         .spawn(async move {
-                            store
-                                .export(&image, &path, project.as_deref())
-                                .map(|()| Some(format!("Saved {}", path.display())))
-                                .map_err(|error| error.to_string())
+                            match file {
+                                Export::Image(image) => {
+                                    store.export(&image, &path, project.as_deref())
+                                }
+                                Export::Office(id, ext) => crate::artifacts::export_copy(
+                                    &office.path(id),
+                                    ext,
+                                    &path,
+                                    project.as_deref(),
+                                ),
+                            }
+                            .map(|()| Some(format!("Saved {}", path.display())))
+                            .map_err(|error| error.to_string())
                         })
                         .await
                 }
@@ -119,7 +142,7 @@ impl Desktop {
                     Ok(None) => {}
                     Err(error) => {
                         view.chats[chat_id].artifact_notice =
-                            Some(format!("Could not save the image. {error}"))
+                            Some(format!("Could not save the copy. {error}"))
                     }
                 }
                 cx.notify();
@@ -295,7 +318,7 @@ impl Desktop {
                             .label("Save as…")
                             .disabled(self.exporting)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.export_image(export.clone(), window, cx)
+                                view.export_file(Export::Image(export.clone()), window, cx)
                             })),
                     )
                     .child(
