@@ -2,7 +2,7 @@ use super::*;
 use crate::office::{Input as Document, Output};
 
 impl Desktop {
-    fn pick_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(store) = self.storage.as_ref().map(Storage::office) else {
             self.error = Some("Office needs workspace storage.".into());
             cx.notify();
@@ -52,88 +52,115 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn office_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn office_controls(
+        &self,
+        chat: &Chat,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         let excel = chat.skill == Skill::Excel;
         let input = chat.document.as_ref().filter(|i| i.excel == excel);
-        column()
-            .gap_1()
-            .child(
-                row()
-                    .child(
-                        Button::new("choose-office")
-                            .ghost()
-                            .label(if self.importing == Some(self.active) {
-                                "Reading…"
-                            } else if excel {
-                                "Attach .xlsx"
-                            } else {
-                                "Attach .docx"
-                            })
-                            .disabled(self.importing.is_some())
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.pick_document(window, cx)),
-                            ),
-                    )
-                    .when_some(input, |line, input| {
-                        line.child(div().truncate().flex_1().child(input.name.clone()))
+        let profile = self.provider.profile();
+        if input.is_none() && profile.is_some() {
+            return None;
+        }
+        Some(
+            column()
+                .gap_1()
+                .when_some(input, |panel, input| {
+                    let doc_icon = if excel {
+                        "file-spreadsheet"
+                    } else {
+                        "file-text"
+                    };
+                    panel.child(
+                        row()
+                            .px_2()
+                            .py_1()
+                            .rounded_lg()
+                            .bg(rgb(0xf6f6fa))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_xs()
+                            .child(icon(doc_icon, ACCENT, 14.))
+                            .child(div().truncate().flex_1().child(input.name.clone()))
                             .child(
-                                Button::new("remove-document")
-                                    .ghost()
-                                    .label("Remove")
+                                div()
+                                    .id("remove-document")
+                                    .cursor_pointer()
+                                    .p_1()
+                                    .rounded_md()
+                                    .hover(|e| e.bg(rgb(0xe8e8f0)))
+                                    .child(icon("x", MUTED, 13.))
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.chats[view.active].document = None;
                                         view.save(cx);
                                     })),
-                            )
-                    }),
-            )
-            .when_some(self.provider.profile(), |panel, profile| {
-                let warning = if profile.base_url.starts_with("http:") {
-                    " (unencrypted HTTP)"
-                } else {
-                    ""
-                };
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(format!("Destination · {}{warning}", profile.base_url)),
-                )
-            })
-            .when_some(input, |panel, input| {
-                let text = if let Some(summary) = input.preview["summary"].as_str() {
-                    summary.to_owned()
-                } else {
-                    input.preview["rows"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|r| {
-                            format!(
-                                "{}   {}{}",
-                                r[0].as_str().unwrap_or_default(),
-                                r[1].as_str().unwrap_or_default(),
-                                if r[2] == false { "  (read only)" } else { "" }
+                            ),
+                    )
+                })
+                .when_some(profile, |panel, profile| {
+                    let warning = if profile.base_url.starts_with("http:") {
+                        " (unencrypted HTTP)"
+                    } else {
+                        ""
+                    };
+                    panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Destination · {}{warning}", profile.base_url)),
+                    )
+                })
+                .when(profile.is_none(), |panel| {
+                    panel.child(
+                        div().text_xs().text_color(rgb(MUTED)).child(
+                            "Configure a model with tool calling to inspect or edit documents.",
+                        ),
+                    )
+                })
+                .when_some(input, |panel, input| {
+                    let text = if let Some(summary) = input.preview["summary"].as_str() {
+                        summary.to_owned()
+                    } else {
+                        input.preview["rows"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|r| {
+                                format!(
+                                    "{}   {}{}",
+                                    r[0].as_str().unwrap_or_default(),
+                                    r[1].as_str().unwrap_or_default(),
+                                    if r[2] == false { "  (read only)" } else { "" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    panel
+                        .when(input.preview["truncated"] == true, |panel| {
+                            panel.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Partial preview · remaining content excluded"),
                             )
                         })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                panel
-                    .when(input.preview["truncated"] == true, |panel| {
-                        panel.child("Partial preview · remaining content excluded")
-                    })
-                    .child(
-                        div()
-                            .id(("office-preview", self.active))
-                            .max_h(px(105.))
-                            .overflow_y_scroll()
-                            .bg(rgb(0xf6f6fa))
-                            .p_2()
-                            .text_xs()
-                            .child(text),
-                    )
-            })
+                        .child(
+                            div()
+                                .id(("office-preview", self.active))
+                                .max_h(px(105.))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .bg(rgb(0xf6f6fa))
+                                .p_2()
+                                .text_xs()
+                                .child(text),
+                        )
+                }),
+        )
     }
 
     pub(super) fn report_button(&self, index: usize, cx: &Context<Self>) -> impl IntoElement {

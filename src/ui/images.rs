@@ -157,51 +157,57 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn attachment_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
-        column()
-            .gap_1()
-            .child(
-                row()
-                    .child(
-                        Button::new("attach-image")
-                            .ghost()
-                            .label(if self.importing == Some(self.active) {
-                                "Importing…"
-                            } else {
-                                "Attach image"
-                            })
-                            .disabled(self.importing.is_some())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.attach_image(ImageSource::Picker, window, cx)
-                            })),
+    pub(super) fn attachment_controls(
+        &self,
+        chat: &Chat,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let missing_model = chat.skill == Skill::EditImage && self.provider.profile().is_none();
+        if chat.attachment.is_none() && !missing_model {
+            return None;
+        }
+        Some(
+            column()
+                .gap_1()
+                .when_some(chat.attachment.as_ref(), |panel, image| {
+                    panel.child(
+                        row()
+                            .px_2()
+                            .py_1()
+                            .rounded_lg()
+                            .bg(rgb(0xf6f6fa))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_xs()
+                            .child(icon("image", ACCENT, 14.))
+                            .child(div().flex_1().truncate().child(format!(
+                                "{} · {} × {}",
+                                image.name, image.width, image.height
+                            )))
+                            .child(
+                                div()
+                                    .id("remove-attachment")
+                                    .cursor_pointer()
+                                    .p_1()
+                                    .rounded_md()
+                                    .hover(|e| e.bg(rgb(0xe8e8f0)))
+                                    .child(icon("x", MUTED, 13.))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.chats[view.active].attachment = None;
+                                        view.save(cx);
+                                    })),
+                            ),
                     )
-                    .when_some(chat.attachment.as_ref(), |line, image| {
-                        line.child(div().flex_1().truncate().child(format!(
-                            "{} · {} × {}",
-                            image.name, image.width, image.height
-                        )))
-                        .child(
-                            Button::new("remove-attachment")
-                                .ghost()
-                                .label("Remove")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.chats[view.active].attachment = None;
-                                    view.save(cx);
-                                })),
-                        )
-                    }),
-            )
-            .when(
-                chat.skill == Skill::EditImage && self.provider.profile().is_none(),
-                |panel| {
+                })
+                .when(missing_model, |panel| {
                     panel.child(
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child("Configure a model with tool calling to edit by prompt."),
                     )
-                },
-            )
+                }),
+        )
     }
 
     pub(super) fn media_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
@@ -209,18 +215,38 @@ impl Desktop {
         match &self.image_provider {
             Ok(provider) => {
                 let transfer = match chat.skill {
-                    Skill::AiImageEdit => "The prompt and attached image will be sent to",
-                    _ => "The prompt will be sent to",
+                    Skill::AiImageEdit => "Sends prompt & attachment to",
+                    _ => "Sends prompt to",
                 };
                 controls = controls
                     .child(
                         row()
                             .flex_wrap()
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Size"))
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(MUTED)).mr_1().child("Size"))
                             .children(ImageSize::ALL.into_iter().map(|size| {
-                                Button::new(size.label())
-                                    .label(size.label())
-                                    .when(size != chat.image_size, |button| button.ghost())
+                                let selected = size == chat.image_size;
+                                div()
+                                    .id(SharedString::from(format!("img-size-{}", size.label())))
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .text_xs()
+                                    .border_1()
+                                    .when(selected, |el| {
+                                        el.bg(rgb(PALE))
+                                            .border_color(rgb(ACCENT))
+                                            .text_color(rgb(ACCENT))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .when(!selected, |el| {
+                                        el.bg(rgb(0xfafafd))
+                                            .border_color(rgb(LINE))
+                                            .text_color(rgb(MUTED))
+                                            .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                    })
+                                    .child(size.label())
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         view.chats[view.active].image_size = size;
                                         view.save(cx);

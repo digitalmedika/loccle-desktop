@@ -246,6 +246,7 @@ pub struct Desktop {
     playing_motion: Option<uuid::Uuid>,
     expanded_diff: Option<(usize, usize)>,
     restoring_checkpoint: bool,
+    skill_menu_open: bool,
     storage: Option<Storage>,
     storage_error: Option<String>,
     draft_save: Option<Task<()>>,
@@ -352,6 +353,7 @@ impl Desktop {
             playing_motion: None,
             expanded_diff: None,
             restoring_checkpoint: false,
+            skill_menu_open: false,
             storage,
             storage_error,
             draft_save: None,
@@ -388,6 +390,7 @@ impl Desktop {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skill_menu_open = false;
         self.settings = Some(ProviderForm::new(window, cx, self.provider.profile()));
         cx.notify();
     }
@@ -443,6 +446,7 @@ impl Desktop {
         self.preview = None;
         self.playing_motion = None;
         self.expanded_diff = None;
+        self.skill_menu_open = false;
         self.settings = None;
         self.error = None;
         let draft = self.chats[index].draft.clone();
@@ -717,6 +721,7 @@ impl Desktop {
             }
         };
         self.error = None;
+        self.skill_menu_open = false;
         self.run = Some(Run {
             chat: id,
             stop: Some(stop),
@@ -1069,6 +1074,186 @@ impl Desktop {
         }
     }
 
+    fn skill_picker_panel(&self, active_skill: Skill, cx: &Context<Self>) -> impl IntoElement {
+        let mut grid = column().gap_2();
+        for pair in Skill::ALL.chunks(2) {
+            let mut line = row().gap_2();
+            for &skill in pair {
+                let selected = skill == active_skill;
+                line = line.child(
+                    row()
+                        .id(SharedString::from(format!("pick-skill-{}", skill.label())))
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .when(selected, |el| el.bg(rgb(PALE)).border_color(rgb(ACCENT)))
+                        .when(!selected, |el| {
+                            el.bg(rgb(0xfafafd))
+                                .border_color(rgb(LINE))
+                                .hover(|h| h.bg(rgb(0xf3f3f8)).border_color(rgb(0xcbcad8)))
+                        })
+                        .child(icon(
+                            skill.icon(),
+                            if selected { ACCENT } else { MUTED },
+                            16.,
+                        ))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if selected { rgb(ACCENT) } else { rgb(INK) })
+                                        .truncate()
+                                        .child(skill.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .truncate()
+                                        .child(skill.summary()),
+                                ),
+                        )
+                        .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.chats[view.active].skill = skill;
+                            view.skill_menu_open = false;
+                            view.error = None;
+                            view.save(cx);
+                        })),
+                );
+            }
+            grid = grid.child(line);
+        }
+        column()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(white())
+            .shadow_md()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("Choose a skill"),
+                    )
+                    .child(
+                        div()
+                            .id("close-skill-menu")
+                            .cursor_pointer()
+                            .p_1()
+                            .rounded_md()
+                            .hover(|h| h.bg(rgb(0xf0f0f5)))
+                            .child(icon("x", MUTED, 14.))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.skill_menu_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(grid)
+    }
+
+    fn composer_attach_button(&self, chat: &Chat, cx: &Context<Self>) -> Option<AnyElement> {
+        let importing = self.importing == Some(self.active);
+        let disabled = self.importing.is_some();
+        let pill = |id: &'static str, label: String, disabled: bool| {
+            row()
+                .id(id)
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(0xfafafd))
+                .text_xs()
+                .text_color(if disabled { rgb(MUTED) } else { rgb(INK) })
+                .when(!disabled, |el| {
+                    el.cursor_pointer()
+                        .hover(|h| h.bg(rgb(0xf2f2f7)).border_color(rgb(ACCENT)))
+                })
+                .child(icon("paperclip", MUTED, 14.))
+                .child(label)
+        };
+        if chat.skill.needs_attachment() {
+            let label = if importing {
+                "Importing…".into()
+            } else if chat.attachment.is_some() {
+                "Replace image".into()
+            } else {
+                "Attach image".into()
+            };
+            return Some(
+                pill("attach-image", label, disabled)
+                    .when(!disabled, |el| {
+                        el.on_click(cx.listener(|view, _, window, cx| {
+                            view.attach_image(images::ImageSource::Picker, window, cx)
+                        }))
+                    })
+                    .into_any_element(),
+            );
+        }
+        if chat.skill == Skill::Motion {
+            let count = chat.motion_images.len();
+            let full = count >= crate::motion::MAX_MOTION_IMAGES;
+            let disabled = disabled || full;
+            let label = if importing {
+                "Importing…".into()
+            } else if count > 0 {
+                format!("Add images ({count}/{})", crate::motion::MAX_MOTION_IMAGES)
+            } else {
+                "Add images".into()
+            };
+            return Some(
+                pill("attach-motion-images", label, disabled)
+                    .when(!disabled, |el| {
+                        el.on_click(cx.listener(|view, _, window, cx| {
+                            view.attach_motion_images(
+                                motion::MotionImageSource::Picker,
+                                window,
+                                cx,
+                            );
+                        }))
+                    })
+                    .into_any_element(),
+            );
+        }
+        if chat.skill.office() {
+            let excel = chat.skill == Skill::Excel;
+            let label = if importing {
+                "Reading…".into()
+            } else if excel {
+                "Attach .xlsx".into()
+            } else {
+                "Attach .docx".into()
+            };
+            return Some(
+                pill("choose-office", label, disabled)
+                    .when(!disabled, |el| {
+                        el.on_click(
+                            cx.listener(|view, _, window, cx| view.pick_document(window, cx)),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
     fn composer(&self, cx: &Context<Self>) -> impl IntoElement {
         let chat = &self.chats[self.active];
         let view = cx.weak_entity();
@@ -1079,21 +1264,27 @@ impl Desktop {
             .as_ref()
             .filter(|run| !other && run.stop.is_some())
             .and_then(|run| run.approval.as_ref());
-        let action = if other {
+        let empty_input = !busy && !other && self.input.read(cx).value().trim().is_empty();
+        let (action, action_icon, action_bg, action_hover) = if other {
             if self.run.as_ref().is_some_and(|run| run.approval.is_some()) {
-                "Review tool request"
+                ("Review request", "shield-alert", ACCENT, 0x5146b8)
             } else {
-                "View active chat"
+                ("Active chat", "eye", ACCENT, 0x5146b8)
             }
         } else if busy {
-            "Stop"
+            ("Stop", "square", 0xc93b47, 0xb02e3a)
         } else {
-            match chat.skill {
-                Skill::GenerateImage => "Generate",
-                Skill::AiImageEdit => "Upload & edit",
-                Skill::Motion => "Render",
-                Skill::Excel | Skill::Word => "Send preview",
-                _ => "Send",
+            let (label, glyph) = match chat.skill {
+                Skill::GenerateImage => ("Generate", "sparkles"),
+                Skill::AiImageEdit => ("Upload & edit", "upload"),
+                Skill::Motion => ("Render", "clapperboard"),
+                Skill::Excel | Skill::Word => ("Send preview", "send-horizontal"),
+                _ => ("Send", "send-horizontal"),
+            };
+            if empty_input {
+                (label, glyph, 0x9b94d9, 0x9b94d9)
+            } else {
+                (label, glyph, ACCENT, 0x5146b8)
             }
         };
         column()
@@ -1120,6 +1311,9 @@ impl Desktop {
             })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_color(rgb(0xac3640)).child(e))
+            })
+            .when(self.skill_menu_open && !busy, |composer| {
+                composer.child(self.skill_picker_panel(chat.skill, cx))
             })
             .child(
                 column()
@@ -1202,55 +1396,119 @@ impl Desktop {
                             }),
                     )
                     .when(chat.skill.needs_attachment() && !busy, |composer| {
-                        composer.child(self.attachment_controls(chat, cx))
+                        composer.when_some(self.attachment_controls(chat, cx), |c, panel| {
+                            c.child(panel)
+                        })
                     })
                     .when(chat.skill == Skill::Motion && !busy, |composer| {
-                        composer.child(self.motion_controls(chat, cx))
+                        composer
+                            .when_some(self.motion_controls(chat, cx), |c, panel| c.child(panel))
                     })
                     .when(chat.skill == Skill::Coding && !busy, |composer| {
                         composer.child(self.coding_controls(chat, cx))
                     })
                     .when(chat.skill.office() && !busy, |composer| {
-                        composer.child(self.office_controls(chat, cx))
+                        composer
+                            .when_some(self.office_controls(chat, cx), |c, panel| c.child(panel))
                     })
                     .when(chat.skill.uses_image_provider() && !busy, |composer| {
                         composer.child(self.media_controls(chat, cx))
                     })
                     .child(
                         row()
-                            .flex_wrap()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(rgb(0xf0f0f5))
                             .justify_between()
+                            .items_center()
+                            .gap_2()
                             .child(
                                 row()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex_wrap()
-                                    .text_color(rgb(MUTED))
-                                    .text_sm()
-                                    .child(icon("sparkles", ACCENT, 16.))
-                                    .children(Skill::ALL.into_iter().map(|skill| {
-                                        Button::new(skill.label())
-                                            .label(skill.label())
-                                            .when(skill != chat.skill, |button| button.ghost())
-                                            .disabled(busy)
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.chats[view.active].skill = skill;
-                                                view.error = None;
-                                                view.save(cx);
-                                            }))
-                                    }))
+                                    .gap_2()
+                                    .when(!busy, |toolbar| {
+                                        toolbar.when_some(
+                                            self.composer_attach_button(chat, cx),
+                                            |bar, btn| bar.child(btn),
+                                        )
+                                    })
+                                    .child(
+                                        row()
+                                            .id("skill-selector")
+                                            .gap_1()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .when(self.skill_menu_open, |el| {
+                                                el.bg(rgb(PALE))
+                                                    .border_color(rgb(ACCENT))
+                                                    .text_color(rgb(ACCENT))
+                                            })
+                                            .when(!self.skill_menu_open, |el| {
+                                                el.bg(rgb(0xfafafd))
+                                                    .border_color(rgb(LINE))
+                                                    .text_color(rgb(INK))
+                                            })
+                                            .when(!busy, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(rgb(PALE)).border_color(rgb(ACCENT))
+                                                    })
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        view.skill_menu_open =
+                                                            !view.skill_menu_open;
+                                                        cx.notify();
+                                                    }))
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(icon(chat.skill.icon(), ACCENT, 14.))
+                                            .child(chat.skill.label())
+                                            .child(icon(
+                                                if self.skill_menu_open {
+                                                    "chevron-up"
+                                                } else {
+                                                    "chevron-down"
+                                                },
+                                                MUTED,
+                                                13.,
+                                            )),
+                                    )
                                     .when(
                                         chat.skill == Skill::General
                                             && chat.project.is_some()
                                             && self.provider.profile().is_some()
                                             && !busy,
-                                        |row| {
+                                        |toolbar| {
                                             let enabled = self.chats[self.active].file_tools;
-                                            row.child(
-                                                Button::new("file-tools")
-                                                    .ghost()
-                                                    .label(if enabled {
-                                                        "File tools on"
+                                            toolbar.child(
+                                                div()
+                                                    .id("file-tools")
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .when(enabled, |el| {
+                                                        el.bg(rgb(PALE))
+                                                            .border_color(rgb(ACCENT))
+                                                            .text_color(rgb(ACCENT))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!enabled, |el| {
+                                                        el.bg(rgb(0xfafafd))
+                                                            .border_color(rgb(LINE))
+                                                            .text_color(rgb(MUTED))
+                                                            .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                    })
+                                                    .child(if enabled {
+                                                        "File tools: On"
                                                     } else {
-                                                        "Enable file tools"
+                                                        "File tools: Off"
                                                     })
                                                     .on_click(cx.listener(|view, _, _, cx| {
                                                         let chat = &mut view.chats[view.active];
@@ -1261,22 +1519,42 @@ impl Desktop {
                                         },
                                     ),
                             )
-                            .child(Button::new("submit").primary().label(action).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    if let Some(run) = &mut this.run {
-                                        if run.chat != this.active {
-                                            let id = run.chat;
-                                            this.select(id, window, cx);
-                                        } else if let Some(stop) = run.stop.take() {
-                                            let _ = stop.send(());
-                                            run.approval = None;
-                                            cx.notify();
+                            .child(
+                                row()
+                                    .id("submit")
+                                    .flex_none()
+                                    .gap_1()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(action_bg))
+                                    .bg(rgb(action_bg))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(white())
+                                    .when(!empty_input, |el| {
+                                        el.cursor_pointer().hover(|h| {
+                                            h.bg(rgb(action_hover)).border_color(rgb(action_hover))
+                                        })
+                                    })
+                                    .child(icon(action_icon, 0xffffff, 14.))
+                                    .child(action)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(run) = &mut this.run {
+                                            if run.chat != this.active {
+                                                let id = run.chat;
+                                                this.select(id, window, cx);
+                                            } else if let Some(stop) = run.stop.take() {
+                                                let _ = stop.send(());
+                                                run.approval = None;
+                                                cx.notify();
+                                            }
+                                        } else {
+                                            this.send(window, cx);
                                         }
-                                    } else {
-                                        this.send(window, cx);
-                                    }
-                                }),
-                            )),
+                                    })),
+                            ),
                     ),
             )
             .child(div().text_center().text_xs().text_color(rgb(MUTED)).child(
@@ -1903,6 +2181,7 @@ mod tests {
                             streaming: String::new(),
                         });
                         view.expanded_diff = Some((turn_idx, 0));
+                        view.skill_menu_open = true;
                         view.save(cx);
                         cx.notify();
                     });

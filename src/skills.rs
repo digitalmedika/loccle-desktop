@@ -49,6 +49,32 @@ impl Skill {
             Self::Coding => "Coding",
         }
     }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::General => "message-square",
+            Self::EditImage => "image",
+            Self::GenerateImage => "sparkles",
+            Self::AiImageEdit => "wand-sparkles",
+            Self::Motion => "clapperboard",
+            Self::Excel => "file-spreadsheet",
+            Self::Word => "file-text",
+            Self::Coding => "code",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::General => "Chat and questions",
+            Self::EditImage => "Resize, pad, crop locally",
+            Self::GenerateImage => "Create image from prompt",
+            Self::AiImageEdit => "Edit image with AI model",
+            Self::Motion => "Timeline MP4 & GIF clips",
+            Self::Excel => "Inspect & edit .xlsx",
+            Self::Word => "Revise .docx & reports",
+            Self::Coding => "Diffs, patches & checks",
+        }
+    }
 }
 
 pub fn image_instructions() -> Result<String, String> {

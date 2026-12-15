@@ -113,104 +113,118 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn motion_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn motion_controls(
+        &self,
+        chat: &Chat,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         let count = chat.motion_images.len();
         let ffmpeg = crate::motion::ffmpeg_status();
-        column()
-            .gap_1()
-            .child(
-                row()
-                    .child(
-                        Button::new("attach-motion-images")
-                            .ghost()
-                            .label(if self.importing == Some(self.active) {
-                                "Importing…"
-                            } else {
-                                "Add images"
-                            })
-                            .disabled(self.importing.is_some() || count >= MAX_MOTION_IMAGES)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.attach_motion_images(MotionImageSource::Picker, window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
+        let missing_model = self.provider.profile().is_none();
+        if count == 0 && ffmpeg.is_ok() && !missing_model {
+            return None;
+        }
+        Some(
+            column()
+                .gap_1()
+                .when(count > 1, |panel| {
+                    panel.child(
+                        row()
+                            .justify_between()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child(format!("{count}/{MAX_MOTION_IMAGES} images")),
+                            .child(format!("Attached images ({count}/{MAX_MOTION_IMAGES})"))
+                            .child(
+                                div()
+                                    .id("clear-motion-images")
+                                    .cursor_pointer()
+                                    .text_color(rgb(ACCENT))
+                                    .hover(|h| h.underline())
+                                    .child("Clear all")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.chats[view.active].motion_images.clear();
+                                        view.save(cx);
+                                    })),
+                            ),
                     )
-                    .when(count > 0, |line| {
-                        line.child(
-                            Button::new("clear-motion-images")
-                                .ghost()
-                                .label("Clear")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.chats[view.active].motion_images.clear();
-                                    view.save(cx);
-                                })),
+                })
+                .children(chat.motion_images.iter().enumerate().map(|(idx, image)| {
+                    row()
+                        .px_2()
+                        .py_1()
+                        .rounded_lg()
+                        .bg(rgb(0xf6f6fa))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .text_xs()
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(PALE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ACCENT))
+                                .child(format!("img-{}", idx + 1)),
                         )
-                    }),
-            )
-            .children(chat.motion_images.iter().enumerate().map(|(idx, image)| {
-                row()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0xf6f6fa))
-                    .text_xs()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
-                            .child(format!("img-{}", idx + 1)),
-                    )
-                    .child(div().flex_1().truncate().child(format!(
-                        "{} · {} × {}",
-                        image.name, image.width, image.height
-                    )))
-                    .when(idx > 0, |line| {
-                        line.child(
-                            Button::new(format!("motion-up-{idx}"))
-                                .ghost()
-                                .label("↑")
+                        .child(div().flex_1().truncate().child(format!(
+                            "{} · {} × {}",
+                            image.name, image.width, image.height
+                        )))
+                        .when(idx > 0, |line| {
+                            line.child(
+                                div()
+                                    .id(SharedString::from(format!("motion-up-{idx}")))
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_color(rgb(MUTED))
+                                    .hover(|h| h.bg(rgb(0xe8e8f0)))
+                                    .child("↑")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.chats[view.active].motion_images.swap(idx - 1, idx);
+                                        view.save(cx);
+                                    })),
+                            )
+                        })
+                        .when(idx + 1 < count, |line| {
+                            line.child(
+                                div()
+                                    .id(SharedString::from(format!("motion-down-{idx}")))
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_color(rgb(MUTED))
+                                    .hover(|h| h.bg(rgb(0xe8e8f0)))
+                                    .child("↓")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.chats[view.active].motion_images.swap(idx, idx + 1);
+                                        view.save(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("motion-remove-{idx}")))
+                                .cursor_pointer()
+                                .p_1()
+                                .rounded_sm()
+                                .hover(|h| h.bg(rgb(0xe8e8f0)))
+                                .child(icon("x", MUTED, 13.))
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.chats[view.active].motion_images.swap(idx - 1, idx);
+                                    view.chats[view.active].motion_images.remove(idx);
                                     view.save(cx);
                                 })),
                         )
-                    })
-                    .when(idx + 1 < count, |line| {
-                        line.child(
-                            Button::new(format!("motion-down-{idx}"))
-                                .ghost()
-                                .label("↓")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.chats[view.active].motion_images.swap(idx, idx + 1);
-                                    view.save(cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(format!("motion-remove-{idx}"))
-                            .ghost()
-                            .label("Remove")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.chats[view.active].motion_images.remove(idx);
-                                view.save(cx);
-                            })),
-                    )
-            }))
-            .when_some(ffmpeg.err(), |panel, error| {
-                panel.child(div().text_xs().text_color(rgb(0xac3640)).child(error))
-            })
-            .when(self.provider.profile().is_none(), |panel| {
-                panel.child(
-                    div().text_xs().text_color(rgb(MUTED)).child(
+                }))
+                .when_some(ffmpeg.err(), |panel, error| {
+                    panel.child(div().text_xs().text_color(rgb(0xac3640)).child(error))
+                })
+                .when(missing_model, |panel| {
+                    panel.child(div().text_xs().text_color(rgb(MUTED)).child(
                         "Configure a model with tool calling to render motion clips by prompt.",
-                    ),
-                )
-            })
+                    ))
+                }),
+        )
     }
 
     pub(super) fn motion_card(&self, clip: &MotionClip, cx: &Context<Self>) -> impl IntoElement {

@@ -131,38 +131,70 @@ impl Desktop {
             }
             Some(root) => {
                 let has_git = crate::coding::is_git_repo(root);
+                let pill = |id: &'static str, active: bool, label: &'static str| {
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .border_1()
+                        .when(active, |el| {
+                            el.bg(rgb(PALE))
+                                .border_color(rgb(ACCENT))
+                                .text_color(rgb(ACCENT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |el| {
+                            el.bg(rgb(0xfafafd))
+                                .border_color(rgb(LINE))
+                                .text_color(rgb(MUTED))
+                                .hover(|h| h.bg(rgb(0xf2f2f7)))
+                        })
+                        .child(label)
+                };
                 panel = panel
                     .child(
                         row()
                             .flex_wrap()
+                            .gap_1()
                             .child(
-                                Button::new("coding-auto-read")
-                                    .label(if chat.coding_auto_read {
+                                pill(
+                                    "coding-auto-read",
+                                    chat.coding_auto_read,
+                                    if chat.coding_auto_read {
                                         "Auto-read: On"
                                     } else {
                                         "Auto-read: Off"
-                                    })
-                                    .when(!chat.coding_auto_read, |btn| btn.ghost())
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
                                         let chat = &mut view.chats[view.active];
                                         chat.coding_auto_read = !chat.coding_auto_read;
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .when(has_git, |line| {
                                 line.child(
-                                    Button::new("coding-checkpoints")
-                                        .label(if chat.coding_checkpoints {
+                                    pill(
+                                        "coding-checkpoints",
+                                        chat.coding_checkpoints,
+                                        if chat.coding_checkpoints {
                                             "Git checkpoints: On"
                                         } else {
                                             "Git checkpoints: Off"
-                                        })
-                                        .when(!chat.coding_checkpoints, |btn| btn.ghost())
-                                        .on_click(cx.listener(|view, _, _, cx| {
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
                                             let chat = &mut view.chats[view.active];
                                             chat.coding_checkpoints = !chat.coding_checkpoints;
                                             view.save(cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                             })
                             .when(!has_git, |line| {
