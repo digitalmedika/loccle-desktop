@@ -62,17 +62,27 @@ pub struct MediaJob {
 
 impl ImageProvider {
     pub fn load() -> Result<Self, &'static str> {
-        let mut read = environment_values()?;
+        Self::from_env(environment_values()?)
+    }
+
+    fn from_env(mut read: impl FnMut(&str) -> Option<String>) -> Result<Self, &'static str> {
         let mut value = |name| {
             read(name)
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
         };
         let base = value("IMAGE_PROVIDER_BASE_URL")
-            .ok_or("Set IMAGE_PROVIDER_BASE_URL in .env to use an image provider.")?;
+            .or_else(|| value("PROVIDER_BASE_URL"))
+            .ok_or(
+                "Set IMAGE_PROVIDER_BASE_URL or PROVIDER_BASE_URL in .env to use an image provider.",
+            )?;
         let model = value("IMAGE_PROVIDER_MODEL")
-            .ok_or("Set IMAGE_PROVIDER_MODEL in .env to select an image model.")?;
-        Self::new(&base, model, value("IMAGE_PROVIDER_API_KEY"))
+            .or_else(|| value("PROVIDER_MODEL"))
+            .ok_or(
+                "Set IMAGE_PROVIDER_MODEL or PROVIDER_MODEL in .env to select an image model.",
+            )?;
+        let key = value("IMAGE_PROVIDER_API_KEY").or_else(|| value("PROVIDER_API_KEY"));
+        Self::new(&base, model, key)
     }
 
     fn new(base: &str, model: String, key: Option<String>) -> Result<Self, &'static str> {
@@ -96,7 +106,9 @@ impl ImageProvider {
             );
         }
         if url.host_str() == Some("api.openai.com") && key.is_none() {
-            return Err("Set IMAGE_PROVIDER_API_KEY in .env to use the OpenAI Image API.");
+            return Err(
+                "Set IMAGE_PROVIDER_API_KEY or PROVIDER_API_KEY in .env to use the OpenAI Image API.",
+            );
         }
         Ok(Self(Arc::new(Profile {
             base_url: base_url.into(),
@@ -450,5 +462,51 @@ mod tests {
         assert!(error.contains("PNG"));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn image_provider_falls_back_to_provider_env_values_when_empty() {
+        // Empty IMAGE_PROVIDER_* values fall back to PROVIDER_* values
+        let fallback = ImageProvider::from_env(|name| match name {
+            "IMAGE_PROVIDER_BASE_URL" => Some("   ".into()),
+            "IMAGE_PROVIDER_MODEL" => Some("".into()),
+            "IMAGE_PROVIDER_API_KEY" => Some("  ".into()),
+            "PROVIDER_BASE_URL" => Some("https://api.openai.com/v1/".into()),
+            "PROVIDER_MODEL" => Some("gpt-image-1".into()),
+            "PROVIDER_API_KEY" => Some("chat-key".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(fallback.destination(), "https://api.openai.com/v1");
+        assert_eq!(fallback.model(), "gpt-image-1");
+        assert_eq!(fallback.0.key.as_deref(), Some("chat-key"));
+
+        // Explicit IMAGE_PROVIDER_* values take precedence over PROVIDER_*
+        let explicit = ImageProvider::from_env(|name| match name {
+            "IMAGE_PROVIDER_BASE_URL" => Some("http://127.0.0.1:9090/v1".into()),
+            "IMAGE_PROVIDER_MODEL" => Some("gpt-image-2".into()),
+            "IMAGE_PROVIDER_API_KEY" => Some("image-key".into()),
+            "PROVIDER_BASE_URL" => Some("http://127.0.0.1:8080/v1".into()),
+            "PROVIDER_MODEL" => Some("gpt-4.1".into()),
+            "PROVIDER_API_KEY" => Some("chat-key".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(explicit.destination(), "http://127.0.0.1:9090/v1");
+        assert_eq!(explicit.model(), "gpt-image-2");
+        assert_eq!(explicit.0.key.as_deref(), Some("image-key"));
+
+        // Missing both base URLs or both models returns an error
+        let missing_base = ImageProvider::from_env(|name| match name {
+            "PROVIDER_MODEL" => Some("gpt-image-1".into()),
+            _ => None,
+        });
+        assert!(missing_base.is_err());
+
+        let missing_model = ImageProvider::from_env(|name| match name {
+            "PROVIDER_BASE_URL" => Some("http://127.0.0.1:8080/v1".into()),
+            _ => None,
+        });
+        assert!(missing_model.is_err());
     }
 }

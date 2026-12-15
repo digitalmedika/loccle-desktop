@@ -91,8 +91,11 @@ IMAGE_PROVIDER_MODEL=gpt-image-2
 IMAGE_PROVIDER_API_KEY=your-image-api-key
 ```
 
-Loccle uses the GPT Image-compatible API with inline PNG results. An
-authentication-free compatible server can omit `IMAGE_PROVIDER_API_KEY`.
+Loccle uses the GPT Image-compatible API with inline PNG results. If
+`IMAGE_PROVIDER_BASE_URL`, `IMAGE_PROVIDER_MODEL`, or `IMAGE_PROVIDER_API_KEY`
+is omitted or empty, each falls back to the corresponding `PROVIDER_BASE_URL`,
+`PROVIDER_MODEL`, or `PROVIDER_API_KEY` value. An authentication-free compatible
+server can leave both API keys empty.
 See the [image generation API](https://developers.openai.com/api/reference/resources/images/methods/generate)
 and [image edits API](https://developers.openai.com/api/reference/resources/images/methods/edit).
 
@@ -106,7 +109,7 @@ and [image edits API](https://developers.openai.com/api/reference/resources/imag
   fresh user submission.
 
 The image service receives the current prompt and, for edits, the selected
-attachment. Chat history and chat credentials stay out of these requests.
+attachment. Chat history stays out of these requests.
 
 ## Excel and Word
 
