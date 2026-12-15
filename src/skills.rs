@@ -10,11 +10,12 @@ pub enum Skill {
     Motion,
     Excel,
     Word,
+    PowerPoint,
     Coding,
 }
 
 impl Skill {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::General,
         Self::EditImage,
         Self::GenerateImage,
@@ -22,6 +23,7 @@ impl Skill {
         Self::Motion,
         Self::Excel,
         Self::Word,
+        Self::PowerPoint,
         Self::Coding,
     ];
 
@@ -46,6 +48,7 @@ impl Skill {
             Self::Motion => "Motion",
             Self::Excel => "Excel",
             Self::Word => "Word",
+            Self::PowerPoint => "PowerPoint",
             Self::Coding => "Coding",
         }
     }
@@ -59,6 +62,7 @@ impl Skill {
             Self::Motion => "clapperboard",
             Self::Excel => "file-spreadsheet",
             Self::Word => "file-text",
+            Self::PowerPoint => "presentation",
             Self::Coding => "code",
         }
     }
@@ -72,6 +76,7 @@ impl Skill {
             Self::Motion => "Timeline MP4 & GIF clips",
             Self::Excel => "Inspect & edit .xlsx",
             Self::Word => "Revise .docx & reports",
+            Self::PowerPoint => "Generate .pptx slide decks",
             Self::Coding => "Diffs, patches & checks",
         }
     }
@@ -93,4 +98,12 @@ pub fn motion_instructions() -> Result<String, String> {
 pub fn coding_instructions() -> Result<String, String> {
     loccle::core::parse_agent_skill_markdown(include_str!("../skills/coding/SKILL.md"), "coding")
         .map(|skill| skill.instructions)
+}
+
+pub fn powerpoint_instructions() -> Result<String, String> {
+    loccle::core::parse_agent_skill_markdown(
+        include_str!("../skills/powerpoint/SKILL.md"),
+        "powerpoint",
+    )
+    .map(|skill| skill.instructions)
 }

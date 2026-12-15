@@ -64,6 +64,7 @@ pub enum Update {
     Image(PendingImage),
     Motion(crate::motion::PendingMotion),
     Office(crate::office::Pending),
+    Presentation(crate::presentation::PendingDeck),
     Coding(CodingActivity),
     MediaDone(PendingImage),
     Progress(&'static str),
@@ -100,6 +101,7 @@ pub enum RunTools {
     Image(ImageJob),
     Motion(crate::motion::Job),
     Office(crate::office::Job),
+    Presentation(crate::presentation::Job),
 }
 
 fn configure_image(
@@ -164,7 +166,11 @@ pub fn start(
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
     let tools = match tools {
-        RunTools::Office(_) | RunTools::Image(_) | RunTools::Motion(_) | RunTools::Coding(_)
+        RunTools::Office(_)
+        | RunTools::Image(_)
+        | RunTools::Motion(_)
+        | RunTools::Presentation(_)
+        | RunTools::Coding(_)
             if provider.profile().is_none() =>
         {
             return Err(std::io::Error::other(
@@ -251,6 +257,7 @@ fn run(
         RunTools::Image(job) => configure_image(&mut config, job, tx.clone())?,
         RunTools::Motion(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Office(job) => job.configure(&mut config, tx.clone())?,
+        RunTools::Presentation(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Project(root) => {
             let root = root
                 .canonicalize()
@@ -1139,6 +1146,93 @@ mod tests {
                 other => panic!("Unexpected chat coding update: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn skill_runs_powerpoint_tool_and_publishes_validated_deck() {
+        use crate::presentation::{self, DeckTheme};
+        use std::sync::Arc;
+
+        struct DeckModel;
+        impl AgentModel for DeckModel {
+            fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+                assert_eq!(request.tools.len(), 1);
+                assert_eq!(request.tools[0].name, "create_presentation");
+                assert!(request.system_prompt.unwrap().contains("emerald"));
+                let has_output = request
+                    .messages
+                    .iter()
+                    .any(|m| m.role == loccle::AgentMessageRole::Tool);
+                let (event, reason) = if has_output {
+                    (
+                        AgentModelEvent::TextDelta {
+                            text: "Created your presentation.".into(),
+                        },
+                        AgentModelFinishReason::Stop,
+                    )
+                } else {
+                    (
+                        AgentModelEvent::ToolCallDelta {
+                            index: Some(0),
+                            tool_call_id: Some("deck-1".into()),
+                            tool_name: Some("create_presentation".into()),
+                            input_text: None,
+                            input: Some(serde_json::json!({
+                                "title": "Launch Overview",
+                                "theme": "emerald",
+                                "slides": [
+                                    { "layout": "title", "title": "Launch Overview", "subtitle": "2026" },
+                                    { "layout": "bullets", "title": "Highlights", "bullets": ["Fast", "Local"] }
+                                ]
+                            })),
+                            metadata: None,
+                        },
+                        AgentModelFinishReason::ToolCalls,
+                    )
+                };
+                stream::iter([
+                    event,
+                    AgentModelEvent::Finish {
+                        reason,
+                        request_id: None,
+                        error: None,
+                        error_class: None,
+                        error_retryable: None,
+                    },
+                ])
+                .boxed()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = presentation::Store(dir.path().join("presentations"));
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(DeckModel)),
+                ..Default::default()
+            },
+            "Create a 2-slide overview".into(),
+            RunTools::Presentation(presentation::Job {
+                store: store.clone(),
+                preferred_theme: DeckTheme::Emerald,
+            }),
+        )
+        .unwrap();
+        let mut published = None;
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) | Update::Text(_) => {}
+                Update::Presentation(pending) => {
+                    published = Some(pending.keep(&store).unwrap());
+                }
+                Update::Done(_) => break,
+                other => panic!("Unexpected presentation update: {other:?}"),
+            }
+        }
+        let deck = published.expect("Expected a validated presentation");
+        assert_eq!(deck.slides.len(), 2);
+        assert_eq!(deck.theme, DeckTheme::Emerald);
+        assert!(store.path(deck.id).is_file());
     }
 
     #[test]

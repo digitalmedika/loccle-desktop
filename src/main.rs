@@ -4,6 +4,7 @@ mod diagnostics;
 mod media;
 mod motion;
 mod office;
+mod presentation;
 mod provider;
 mod runtime;
 mod skills;

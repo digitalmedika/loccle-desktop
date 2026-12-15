@@ -11,8 +11,9 @@ Sidebar search, project reconnection, keyboard shortcuts, and narrow-window
 drawer/overlay layouts are available. Users can enable workspace file reads per
 project conversation and approve or deny each read.
 Keys entered in the profile screen are held for the current launch.
-Built-in General, Edit Image, Generate Image, AI Edit, Motion, Excel, Word, and
-Coding skills are selectable per conversation from a compact skill picker.
+Built-in General, Edit Image, Generate Image, AI Edit, Motion, Excel, Word,
+PowerPoint, and Coding skills are selectable per conversation from a compact
+skill picker.
 Edit Image processes one attachment locally through the SDK tool interface,
 with a before-and-after preview in the conversation and export to a new file.
 Generate Image and AI Edit use a separate GPT Image-compatible provider.

@@ -123,10 +123,12 @@ pub fn collect_local_dependencies() -> Vec<DependencyStatus> {
     };
 
     let office = DependencyStatus {
-        name: "Office (Excel & Word)",
+        name: "Office (Excel, Word & PowerPoint)",
         scope: "Built-in native Rust",
         available: true,
-        detail: "Ready · native OOXML worker (no Python or LibreOffice required)".into(),
+        detail:
+            "Ready · native OOXML worker (.xlsx, .docx, .pptx — no Python or LibreOffice required)"
+                .into(),
         guidance: None,
     };
 
@@ -203,7 +205,7 @@ mod tests {
         let report = format_cli_report();
         assert!(report.contains(env!("CARGO_PKG_VERSION")));
         assert!(report.contains("Local image editing"));
-        assert!(report.contains("Office (Excel & Word)"));
+        assert!(report.contains("Office (Excel, Word & PowerPoint)"));
         assert!(report.contains("FFmpeg"));
         assert!(report.contains("Git"));
     }

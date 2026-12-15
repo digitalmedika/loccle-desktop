@@ -133,6 +133,20 @@ Office turns stay out of subsequent model history. The workspace stores
 snapshots, current previews, change lists, responses and output copies
 locally without encryption. Removing an attachment clears the selection.
 
+## PowerPoint
+
+Choose **PowerPoint** to generate 16:9 widescreen `.pptx` slide decks natively
+in Rust (no Python or LibreOffice required).
+
+1. Select **PowerPoint** in the skill picker and choose a theme (**Indigo**,
+   **Slate**, **Emerald**, or **Dark**).
+2. Describe the presentation topic, audience, and desired slides (for example,
+   `Create a 5-slide Q3 product strategy deck with key metrics and a before/after comparison.`).
+3. Loccle generates a validated OOXML `.pptx` supporting cover (`title`),
+   `bullets`, `two_column`, `section`, and `summary` (KPI cards) layouts.
+4. Flip through the inline slide preview (`← Prev` / `Next →` or slide numbers),
+   review optional speaker notes, and choose **Save .pptx as…** to export a copy.
+
 ## Motion
 
 Choose **Motion** to create local MP4 videos or animated GIFs from attached
@@ -239,6 +253,7 @@ document and report compatibility using a temporary LibreOffice profile.
 
 ```sh
 cargo test --locked libreoffice_round_trip -- --ignored
+cargo test --locked libreoffice_converts_generated_pptx_to_pdf -- --ignored
 ```
 
 Run the optional Motion integration test against your configured chat model. It

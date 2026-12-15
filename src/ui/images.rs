@@ -11,6 +11,7 @@ pub(super) enum Export {
     Image(ImageFile),
     Motion(crate::motion::MotionClip),
     Office(uuid::Uuid, &'static str),
+    Presentation(crate::presentation::DeckOutput),
 }
 impl Desktop {
     pub(super) fn attach_image(
@@ -105,11 +106,13 @@ impl Desktop {
             .or_else(std::env::home_dir)
             .unwrap_or_else(|| ".".into());
         let office = self.storage.as_ref().unwrap().office();
+        let presentations = self.storage.as_ref().unwrap().presentations();
         let motion = self.storage.as_ref().unwrap().motion();
         let name = match &file {
             Export::Image(image) => image.name.clone(),
             Export::Motion(clip) => clip.name.clone(),
             Export::Office(_, ext) => format!("edited.{ext}"),
+            Export::Presentation(deck) => deck.name.clone(),
         };
         let choice = cx.prompt_for_new_path(&directory, Some(&name));
         self.exporting = true;
@@ -132,6 +135,9 @@ impl Desktop {
                                     &path,
                                     project.as_deref(),
                                 ),
+                                Export::Presentation(deck) => {
+                                    presentations.export(&deck, &path, project.as_deref())
+                                }
                             }
                             .map(|()| Some(format!("Saved {}", path.display())))
                             .map_err(|error| error.to_string())

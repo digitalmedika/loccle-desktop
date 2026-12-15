@@ -2,8 +2,9 @@ mod coding;
 mod images;
 mod motion;
 mod office;
+mod presentation;
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use crate::{
     artifacts::{ImageFile, ImageJob},
@@ -98,6 +99,8 @@ struct Turn {
     #[serde(default)]
     documents: Vec<crate::office::Output>,
     #[serde(default)]
+    decks: Vec<crate::presentation::DeckOutput>,
+    #[serde(default)]
     coding_events: Vec<crate::coding::CodingActivity>,
     #[serde(skip)]
     streaming: String,
@@ -178,6 +181,8 @@ struct Chat {
     attachment: Option<ImageFile>,
     #[serde(default)]
     motion_images: Vec<ImageFile>,
+    #[serde(default)]
+    deck_theme: crate::presentation::DeckTheme,
     #[serde(default)]
     coding_checkpoints: bool,
     #[serde(skip)]
@@ -298,6 +303,7 @@ pub struct Desktop {
     exporting: bool,
     preview: Option<uuid::Uuid>,
     playing_motion: Option<uuid::Uuid>,
+    deck_slide: HashMap<uuid::Uuid, usize>,
     expanded_diff: Option<(usize, usize)>,
     restoring_checkpoint: bool,
     skill_menu_open: bool,
@@ -422,6 +428,7 @@ impl Desktop {
             exporting: false,
             preview: None,
             playing_motion: None,
+            deck_slide: HashMap::new(),
             expanded_diff: None,
             restoring_checkpoint: false,
             skill_menu_open: false,
@@ -671,7 +678,9 @@ impl Desktop {
         } else {
             None
         };
-        let store = if matches!(skill, Skill::General | Skill::Coding) || skill.office() {
+        let store = if matches!(skill, Skill::General | Skill::Coding | Skill::PowerPoint)
+            || skill.office()
+        {
             None
         } else {
             let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
@@ -681,7 +690,37 @@ impl Desktop {
             };
             Some(store)
         };
-        let (worker, history_len) = if skill == Skill::Coding {
+        let (worker, history_len) = if skill == Skill::PowerPoint {
+            let Some(store) = self.storage.as_ref().map(Storage::presentations) else {
+                self.error = Some("PowerPoint needs local workspace storage.".into());
+                cx.notify();
+                return;
+            };
+            let history: Vec<_> = chat
+                .turns
+                .iter()
+                .filter(|turn| {
+                    matches!(turn.status, TurnStatus::Complete)
+                        && !turn.remote_image
+                        && turn.office_skill.is_none()
+                })
+                .flat_map(Turn::model_history)
+                .collect();
+            let len = history.len();
+            let job = crate::presentation::Job {
+                store,
+                preferred_theme: chat.deck_theme,
+            };
+            (
+                runtime::start(
+                    self.provider.clone(),
+                    history,
+                    prompt.clone(),
+                    RunTools::Presentation(job),
+                ),
+                len,
+            )
+        } else if skill == Skill::Coding {
             let history: Vec<_> = chat
                 .turns
                 .iter()
@@ -834,6 +873,7 @@ impl Desktop {
             remote_image,
             office_skill: skill.office().then_some(skill),
             documents: vec![],
+            decks: vec![],
             coding_events: vec![],
             streaming: String::new(),
         });
@@ -854,7 +894,11 @@ impl Desktop {
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
                 let artifact_ready = matches!(
                     &event,
-                    Update::Image(_) | Update::Office(_) | Update::Motion(_) | Update::Coding(_)
+                    Update::Image(_)
+                        | Update::Office(_)
+                        | Update::Presentation(_)
+                        | Update::Motion(_)
+                        | Update::Coding(_)
                 );
                 let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
@@ -890,6 +934,23 @@ impl Desktop {
                                         this.preview = Some(output.file().id());
                                     }
                                     turn.images.push(output.keep());
+                                }
+                            }
+                            Update::Presentation(output) => {
+                                if this.run.as_ref().is_some_and(|run| run.stop.is_some())
+                                    && let Some(storage) = &this.storage
+                                {
+                                    match output.keep(&storage.presentations()) {
+                                        Ok(deck) => {
+                                            this.deck_slide.insert(deck.id, 0);
+                                            turn.decks.push(deck);
+                                        }
+                                        Err(e) => {
+                                            chat.artifact_notice = Some(format!(
+                                                "Could not store presentation. {e}"
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                             Update::Coding(activity) => {
@@ -1765,6 +1826,7 @@ impl Desktop {
                 Skill::GenerateImage => ("Generate", "sparkles"),
                 Skill::AiImageEdit => ("Upload & edit", "upload"),
                 Skill::Motion => ("Render", "clapperboard"),
+                Skill::PowerPoint => ("Create deck", "presentation"),
                 Skill::Excel | Skill::Word => ("Send preview", "send-horizontal"),
                 _ => ("Send", "send-horizontal"),
             };
@@ -1894,6 +1956,9 @@ impl Desktop {
                     })
                     .when(chat.skill == Skill::Coding && !busy, |composer| {
                         composer.child(self.coding_controls(chat, cx))
+                    })
+                    .when(chat.skill == Skill::PowerPoint && !busy, |composer| {
+                        composer.child(self.presentation_controls(chat, cx))
                     })
                     .when(chat.skill.office() && !busy, |composer| {
                         composer
@@ -2170,6 +2235,7 @@ impl Render for Desktop {
             Skill::GenerateImage => "Describe the image you want to generate.",
             Skill::AiImageEdit => "Attach an image and describe what to change.",
             Skill::Motion => "Attach images and describe your timeline, titles, and transitions.",
+            Skill::PowerPoint => "Describe the presentation topic, audience, and slide goals.",
             Skill::Coding if chat.project.is_some() => {
                 "Ask to inspect files, propose a reviewed patch, or run tests."
             }
@@ -2255,6 +2321,11 @@ impl Render for Desktop {
                             turn.documents
                                 .iter()
                                 .map(|output| self.document_card(output, cx)),
+                        )
+                        .children(
+                            turn.decks
+                                .iter()
+                                .map(|deck| self.presentation_card(deck, cx)),
                         )
                         .children(turn.images.iter().map(|image| {
                             self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
@@ -2414,6 +2485,7 @@ mod tests {
                         remote_image: false,
                         office_skill: None,
                         documents: vec![],
+                        decks: vec![],
                         coding_events: vec![],
                         streaming: "unsaved partial response".into(),
                     }],
@@ -2511,6 +2583,7 @@ mod tests {
                     remote_image: false,
                     office_skill: None,
                     documents: vec![],
+                    decks: vec![],
                     coding_events: vec![],
                     streaming: String::new(),
                 }],
@@ -2576,6 +2649,7 @@ mod tests {
                     remote_image: false,
                     office_skill: None,
                     documents: vec![],
+                    decks: vec![],
                     coding_events: events.clone(),
                     streaming: String::new(),
                 }],
@@ -2589,6 +2663,59 @@ mod tests {
         assert_eq!(restored.chats[0].skill, crate::skills::Skill::Coding);
         assert!(restored.chats[0].coding_checkpoints);
         assert_eq!(restored.chats[0].turns[0].coding_events, events);
+    }
+
+    #[test]
+    fn workspace_restores_powerpoint_skill_and_decks() {
+        use crate::presentation::{DeckOutput, DeckTheme, SlideLayout, SlideSpec};
+        let directory = tempfile::tempdir().unwrap();
+        let deck = DeckOutput {
+            id: uuid::Uuid::new_v4(),
+            name: "pitch.pptx".into(),
+            title: "Pitch Deck".into(),
+            theme: DeckTheme::Dark,
+            slides: vec![SlideSpec {
+                layout: SlideLayout::Title,
+                title: "Pitch Deck".into(),
+                subtitle: Some("Series A".into()),
+                footer: None,
+                bullets: vec![],
+                left_heading: None,
+                left_bullets: vec![],
+                right_heading: None,
+                right_bullets: vec![],
+                metrics: vec![],
+                notes: Some("Keep opening concise.".into()),
+            }],
+        };
+        let workspace = Workspace {
+            active: 0,
+            chats: vec![Chat {
+                skill: crate::skills::Skill::PowerPoint,
+                deck_theme: DeckTheme::Dark,
+                turns: vec![Turn {
+                    messages: vec![loccle::AgentMessage::user("Create a pitch deck")],
+                    status: TurnStatus::Complete,
+                    attachment: None,
+                    images: Vec::new(),
+                    motions: Vec::new(),
+                    remote_image: false,
+                    office_skill: None,
+                    documents: vec![],
+                    decks: vec![deck.clone()],
+                    coding_events: vec![],
+                    streaming: String::new(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
+        storage.save(&workspace).unwrap();
+        let restored: Workspace = storage.load().unwrap().unwrap();
+        assert_eq!(restored.chats[0].skill, crate::skills::Skill::PowerPoint);
+        assert_eq!(restored.chats[0].deck_theme, DeckTheme::Dark);
+        assert_eq!(restored.chats[0].turns[0].decks, vec![deck]);
     }
 
     #[test]
@@ -2724,6 +2851,7 @@ mod tests {
                             remote_image: false,
                             office_skill: None,
                             documents: vec![],
+                            decks: vec![],
                             coding_events: vec![],
                             streaming: String::new(),
                         });
@@ -2794,6 +2922,7 @@ mod tests {
                             remote_image: false,
                             office_skill: None,
                             documents: vec![],
+                            decks: vec![],
                             coding_events: vec![],
                             streaming: String::new(),
                         });
@@ -2816,6 +2945,7 @@ mod tests {
                             remote_image: false,
                             office_skill: None,
                             documents: vec![],
+                            decks: vec![],
                             coding_events: vec![
                                 crate::coding::CodingActivity::PatchApplied {
                                     diffs: vec![crate::coding::FileDiffPreview {
