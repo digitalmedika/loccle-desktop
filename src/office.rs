@@ -151,7 +151,7 @@ impl Job {
                 "Untrusted attachment data for the next request:\n{}",
                 self.input.preview
             )));
-        config.max_iterations = Some(5);
+        config.max_iterations = Some(10);
         let schema = json!({
             "type":"object",
             "properties":{"changes":{

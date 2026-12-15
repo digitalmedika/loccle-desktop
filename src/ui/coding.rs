@@ -174,10 +174,11 @@ impl Desktop {
                                 ),
                         )
                         .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.chats[view.active].coding_mode = mode;
                             view.coding_mode_menu_open = false;
                             view.error = None;
+                            view.input.update(cx, |state, cx| state.focus(window, cx));
                             view.save(cx);
                         })),
                 );
@@ -406,6 +407,157 @@ impl Desktop {
                     ),
                 ),
         )
+    }
+
+    pub(super) fn coding_activity_group(
+        &self,
+        turn_index: usize,
+        events: &[CodingActivity],
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let mut commands = 0usize;
+        let mut failed_commands = 0usize;
+        let mut files_edited = 0usize;
+        let mut failed_patches = 0usize;
+        let mut rejected = 0usize;
+        let mut checkpoints = 0usize;
+
+        for event in events {
+            match event {
+                CodingActivity::Checkpoint(_) => checkpoints += 1,
+                CodingActivity::PatchApplied { diffs } => files_edited += diffs.len(),
+                CodingActivity::PatchFailed { .. } => failed_patches += 1,
+                CodingActivity::PatchRejected { .. } => rejected += 1,
+                CodingActivity::CommandRuns(runs) => {
+                    commands += runs.len();
+                    failed_commands += runs.iter().filter(|r| !r.success).count();
+                }
+                CodingActivity::CommandRejected { commands: cmds } => {
+                    rejected += cmds.len().max(1);
+                }
+            }
+        }
+
+        let mut parts = Vec::new();
+        if files_edited > 0 {
+            parts.push(format!(
+                "{files_edited} {} edited",
+                if files_edited == 1 { "file" } else { "files" }
+            ));
+        }
+        if commands > 0 {
+            let mut label = format!(
+                "{commands} {}",
+                if commands == 1 { "command" } else { "commands" }
+            );
+            if failed_commands > 0 {
+                label.push_str(&format!(" ({failed_commands} failed)"));
+            }
+            parts.push(label);
+        }
+        if failed_patches > 0 {
+            parts.push(format!(
+                "{failed_patches} failed {}",
+                if failed_patches == 1 {
+                    "patch"
+                } else {
+                    "patches"
+                }
+            ));
+        }
+        if rejected > 0 {
+            parts.push(format!("{rejected} rejected"));
+        }
+        if checkpoints > 0 {
+            parts.push(format!(
+                "{checkpoints} {}",
+                if checkpoints == 1 {
+                    "checkpoint"
+                } else {
+                    "checkpoints"
+                }
+            ));
+        }
+        let summary = if parts.is_empty() {
+            format!("{} tool steps", events.len())
+        } else {
+            parts.join(" · ")
+        };
+        let has_failure = failed_commands > 0 || failed_patches > 0;
+        let expanded = self.expanded_activity.contains(&turn_index);
+
+        column()
+            .gap_2()
+            .child(
+                row()
+                    .id(SharedString::from(format!(
+                        "toggle-activity-{}-{turn_index}",
+                        self.active
+                    )))
+                    .cursor_pointer()
+                    .px_3()
+                    .py_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if expanded { rgb(ACCENT) } else { rgb(LINE) })
+                    .bg(if expanded {
+                        rgb(0xf6f5fe)
+                    } else {
+                        rgb(0xfafafd)
+                    })
+                    .hover(|h| h.bg(rgb(0xf2f2f8)))
+                    .gap_2()
+                    .text_xs()
+                    .child(icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        MUTED,
+                        14.,
+                    ))
+                    .child(icon(
+                        "terminal",
+                        if has_failure { DIFF_DEL_FG } else { ACCENT },
+                        13.,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if has_failure {
+                                rgb(DIFF_DEL_FG)
+                            } else {
+                                rgb(INK)
+                            })
+                            .child(summary),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(if expanded {
+                        "Hide"
+                    } else {
+                        "Details"
+                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.expanded_activity.remove(&turn_index) {
+                            view.expanded_activity.insert(turn_index);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(expanded, |group| {
+                group.child(
+                    column()
+                        .gap_2()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(rgb(LINE))
+                        .children(events.iter().enumerate().map(|(ev_idx, activity)| {
+                            self.coding_activity_card(turn_index, ev_idx, activity, cx)
+                        })),
+                )
+            })
     }
 
     pub(super) fn coding_activity_card(

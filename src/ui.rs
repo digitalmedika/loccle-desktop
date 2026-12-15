@@ -4,7 +4,10 @@ mod motion;
 mod office;
 mod presentation;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use crate::{
     artifacts::{ImageFile, ImageJob},
@@ -512,6 +515,7 @@ pub struct Desktop {
     preview: Option<uuid::Uuid>,
     playing_motion: Option<uuid::Uuid>,
     deck_slide: HashMap<uuid::Uuid, usize>,
+    expanded_activity: HashSet<usize>,
     expanded_diff: Option<(usize, usize)>,
     restoring_checkpoint: bool,
     skill_menu_open: bool,
@@ -638,6 +642,7 @@ impl Desktop {
             preview: None,
             playing_motion: None,
             deck_slide: HashMap::new(),
+            expanded_activity: HashSet::new(),
             expanded_diff: None,
             restoring_checkpoint: false,
             skill_menu_open: false,
@@ -762,6 +767,7 @@ impl Desktop {
         self.active = index;
         self.preview = None;
         self.playing_motion = None;
+        self.expanded_activity.clear();
         self.expanded_diff = None;
         self.skill_menu_open = false;
         self.coding_mode_menu_open = false;
@@ -1215,7 +1221,6 @@ impl Desktop {
                 if this
                     .update(cx, |this, cx| {
                         let chat = &mut this.chats[id];
-                        let turn_idx = chat.turns.len().saturating_sub(1);
                         let turn = chat.turns.last_mut().unwrap();
                         match event {
                             Update::Text(s) => {
@@ -1272,12 +1277,6 @@ impl Desktop {
                                 }
                             }
                             Update::Coding(activity) => {
-                                let event_idx = turn.coding_events.len();
-                                if matches!(activity, crate::coding::CodingActivity::PatchApplied { .. })
-                                    && this.active == id
-                                {
-                                    this.expanded_diff = Some((turn_idx, event_idx));
-                                }
                                 turn.coding_events.push(activity);
                             }
                             Update::Motion(output) => {
@@ -2769,45 +2768,18 @@ impl Render for Desktop {
                                 .child(turn.prompt()),
                         ),
                     )
-                    .child(
-                        column()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(brand_logo(20.))
-                                    .child("Loccle"),
+                    .when(!turn.coding_events.is_empty(), |turn_col| {
+                        turn_col.child(self.coding_activity_group(index, &turn.coding_events, cx))
+                    })
+                    .when(!answer.is_empty(), |turn_col| {
+                        turn_col.child(
+                            TextView::markdown(
+                                SharedString::from(format!("answer-{}-{index}", self.active)),
+                                answer.clone(),
                             )
-                            .when(!answer.is_empty(), |col| {
-                                col.child(
-                                    TextView::markdown(
-                                        SharedString::from(format!(
-                                            "answer-{}-{index}",
-                                            self.active
-                                        )),
-                                        answer.clone(),
-                                    )
-                                    .selectable(true),
-                                )
-                            })
-                            .when_some(running_label, |col, stage| {
-                                col.child(
-                                    row()
-                                        .gap_2()
-                                        .py_1()
-                                        .child(Spinner::new().small().color(rgb(ACCENT).into()))
-                                        .child(
-                                            ShimmerText::new(stage)
-                                                .id(SharedString::from(format!(
-                                                    "turn-progress-{}-{index}",
-                                                    self.active
-                                                )))
-                                                .text_sm()
-                                                .text_color(rgb(MUTED)),
-                                        ),
-                                )
-                            }),
-                    )
+                            .selectable(true),
+                        )
+                    })
                     .when(
                         turn.office_skill == Some(Skill::Excel)
                             && matches!(turn.status, TurnStatus::Complete)
@@ -2827,14 +2799,6 @@ impl Render for Desktop {
                     .children(turn.images.iter().map(|image| {
                         self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
                     }))
-                    .children(
-                        turn.coding_events
-                            .iter()
-                            .enumerate()
-                            .map(|(ev_idx, activity)| {
-                                self.coding_activity_card(index, ev_idx, activity, cx)
-                            }),
-                    )
                     .children(turn.motions.iter().map(|clip| self.motion_card(clip, cx)))
                     .when_some(
                         match &turn.status {
@@ -2842,7 +2806,24 @@ impl Render for Desktop {
                             _ => None,
                         },
                         |e, n| e.child(div().text_sm().text_color(rgb(MUTED)).child(n)),
-                    ),
+                    )
+                    .when_some(running_label, |turn_col, stage| {
+                        turn_col.child(
+                            row()
+                                .gap_2()
+                                .py_1()
+                                .child(Spinner::new().small().color(rgb(ACCENT).into()))
+                                .child(
+                                    ShimmerText::new(stage)
+                                        .id(SharedString::from(format!(
+                                            "turn-progress-{}-{index}",
+                                            self.active
+                                        )))
+                                        .text_sm()
+                                        .text_color(rgb(MUTED)),
+                                ),
+                        )
+                    }),
             );
         }
         let root = div()

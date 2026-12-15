@@ -104,6 +104,18 @@ pub enum RunTools {
     Presentation(crate::presentation::Job),
 }
 
+const DEFAULT_CODING_MAX_ITERATIONS: u32 = 200;
+
+fn coding_max_iterations() -> u32 {
+    crate::provider::environment_values()
+        .ok()
+        .and_then(|mut get| get("LOCCLE_MAX_ITERATIONS"))
+        .or_else(|| std::env::var("LOCCLE_MAX_ITERATIONS").ok())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_CODING_MAX_ITERATIONS)
+}
+
 fn configure_image(
     config: &mut AgentConfig,
     job: ImageJob,
@@ -115,7 +127,7 @@ fn configure_image(
         job.input.width,
         job.input.height,
     ));
-    config.max_iterations = Some(8);
+    config.max_iterations = Some(12);
     config.tools.push(loccle::create_tool(
         "edit_image",
         "Edit the selected image locally. Use resize, pad, crop, or convert. Return a previewable PNG or JPEG.",
@@ -390,7 +402,7 @@ fn run(
                 job.mode.system_prompt_addon(),
                 coding::workspace_context(&root)
             ));
-            config.max_iterations = Some(16);
+            config.max_iterations = Some(coding_max_iterations());
             let fs_opts = loccle::core::FsToolOptions::workspace_only();
             config
                 .tools
@@ -587,20 +599,31 @@ fn run(
     result
 }
 
+fn format_failure(raw: &str) -> String {
+    if raw.contains("maxIterations") {
+        return format!(
+            "Reached the maximum step limit ({}). Send a follow-up message to continue.",
+            raw.split('(')
+                .nth(1)
+                .and_then(|s| s.split(')').next())
+                .unwrap_or("limit")
+        );
+    }
+    match loccle::classify_provider_error(raw) {
+        loccle::ProviderErrorClass::Auth => "Provider authentication failed.",
+        loccle::ProviderErrorClass::ContextWindowExceeded => {
+            "Conversation too long. Start a new chat."
+        }
+        _ => "Provider request failed. Check the connection, model, and endpoint.",
+    }
+    .into()
+}
+
 fn outcome(result: loccle::AgentRunResult) -> Result<Update, String> {
     match result.status {
         AgentRunStatus::Completed => Ok(Update::Done(result.messages)),
         AgentRunStatus::Aborted => Ok(Update::Stopped),
-        _ => Err(
-            match loccle::classify_provider_error(result.error.as_deref().unwrap_or_default()) {
-                loccle::ProviderErrorClass::Auth => "Provider authentication failed.",
-                loccle::ProviderErrorClass::ContextWindowExceeded => {
-                    "Conversation too long. Start a new chat."
-                }
-                _ => "Provider request failed. Check the connection, model, and endpoint.",
-            }
-            .into(),
-        ),
+        _ => Err(format_failure(result.error.as_deref().unwrap_or_default())),
     }
 }
 
@@ -1573,6 +1596,13 @@ mod tests {
             }
         }
         assert!(edited, "Provider did not call edit_image");
+    }
+
+    #[test]
+    fn outcome_reports_max_iterations_separately_from_provider_errors() {
+        let err = format_failure("Agent runtime exceeded maxIterations (200)");
+        assert!(err.contains("200"));
+        assert!(!err.contains("Provider request failed"));
     }
 
     #[test]

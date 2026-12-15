@@ -259,7 +259,7 @@ impl Job {
             self.preferred_theme.label(),
             self.preferred_theme.label().to_ascii_lowercase()
         ));
-        config.max_iterations = Some(6);
+        config.max_iterations = Some(12);
 
         let schema = json!({
             "type": "object",

@@ -427,7 +427,7 @@ impl Job {
         };
 
         config.system_prompt = Some(format!("{instructions}\n\n{inventory}"));
-        config.max_iterations = Some(6);
+        config.max_iterations = Some(12);
 
         let schema = json!({
             "type": "object",
