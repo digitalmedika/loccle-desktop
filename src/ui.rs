@@ -164,6 +164,15 @@ enum TurnStatus {
     Incomplete(String),
 }
 
+fn truncate_for_history(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let kept: String = trimmed.chars().take(max_chars).collect();
+    format!("{kept}…")
+}
+
 impl Turn {
     fn prompt(&self) -> String {
         self.messages
@@ -185,25 +194,158 @@ impl Turn {
             .join("\n\n")
     }
 
+    fn activity_summary(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        for event in &self.coding_events {
+            match event {
+                crate::coding::CodingActivity::Checkpoint(record) => {
+                    if record.restored {
+                        lines.push(format!("Restored git checkpoint {}.", record.short_ref));
+                    } else {
+                        lines.push(format!("Created git checkpoint {}.", record.short_ref));
+                    }
+                }
+                crate::coding::CodingActivity::PatchApplied { diffs } => {
+                    let files: Vec<String> = diffs
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{} {} (+{} -{})",
+                                d.action.tag(),
+                                d.path,
+                                d.added,
+                                d.removed
+                            )
+                        })
+                        .collect();
+                    if !files.is_empty() {
+                        lines.push(format!("Applied patch: {}", files.join(", ")));
+                    }
+                }
+                crate::coding::CodingActivity::PatchRejected { paths } => {
+                    if !paths.is_empty() {
+                        lines.push(format!("Patch rejected by user: {}", paths.join(", ")));
+                    }
+                }
+                crate::coding::CodingActivity::PatchFailed { paths, error } => {
+                    let label = if paths.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", paths.join(", "))
+                    };
+                    lines.push(format!(
+                        "Patch failed{label}: {}",
+                        truncate_for_history(error, 240)
+                    ));
+                }
+                crate::coding::CodingActivity::CommandRuns(runs) => {
+                    for run in runs {
+                        let status = if run.success { "passed" } else { "failed" };
+                        let mut entry = format!("Ran `{}` ({status})", run.command);
+                        if let Some(err) = &run.error
+                            && !err.trim().is_empty()
+                        {
+                            entry.push_str(": ");
+                            entry.push_str(&truncate_for_history(err, 320));
+                        } else if !run.output.trim().is_empty() {
+                            entry.push_str(": ");
+                            entry.push_str(&truncate_for_history(&run.output, 320));
+                        }
+                        lines.push(entry);
+                    }
+                }
+                crate::coding::CodingActivity::CommandRejected { commands } => {
+                    if !commands.is_empty() {
+                        lines.push(format!("Command rejected by user: {}", commands.join("; ")));
+                    }
+                }
+            }
+        }
+        for deck in &self.decks {
+            lines.push(format!(
+                "Generated PowerPoint deck: {} ({} slides).",
+                deck.name,
+                deck.slides.len()
+            ));
+        }
+        for image in &self.images {
+            lines.push(format!(
+                "Generated image: {} ({}x{}).",
+                image.name, image.width, image.height
+            ));
+        }
+        for clip in &self.motions {
+            lines.push(format!(
+                "Rendered motion clip: {} ({}x{}, {}ms).",
+                clip.name, clip.width, clip.height, clip.duration_ms
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
     fn model_history(&self) -> Vec<AgentMessage> {
-        if !self
+        if let TurnStatus::Incomplete(notice) = &self.status {
+            let prompt = self.prompt();
+            if prompt.trim().is_empty() {
+                return Vec::new();
+            }
+            let mut assistant_parts = Vec::new();
+            let partial = self.answer();
+            if !partial.is_empty() {
+                assistant_parts.push(partial);
+            }
+            if let Some(summary) = self.activity_summary() {
+                assistant_parts.push(format!("Progress before interruption:\n{summary}"));
+            }
+            assistant_parts.push(format!("[Turn interrupted before completion: {notice}]"));
+            return vec![
+                AgentMessage::user(prompt),
+                AgentMessage::new(
+                    AgentMessageRole::Assistant,
+                    vec![AgentMessagePart::text(assistant_parts.join("\n\n"))],
+                ),
+            ];
+        }
+        let filtered: Vec<AgentMessage> = if !self
             .messages
             .iter()
             .any(|message| message.role == AgentMessageRole::Tool)
         {
-            return self.messages.clone();
-        }
-        self.messages
+            self.messages.clone()
+        } else {
+            self.messages
+                .iter()
+                .filter_map(|message| {
+                    if message.role == AgentMessageRole::Tool {
+                        return None;
+                    }
+                    let content = message.text();
+                    (!content.is_empty()).then(|| {
+                        AgentMessage::new(message.role, vec![AgentMessagePart::text(content)])
+                    })
+                })
+                .collect()
+        };
+        if filtered
             .iter()
-            .filter_map(|message| {
-                if message.role == AgentMessageRole::Tool {
-                    return None;
-                }
-                let content = message.text();
-                (!content.is_empty())
-                    .then(|| AgentMessage::new(message.role, vec![AgentMessagePart::text(content)]))
-            })
-            .collect()
+            .any(|message| message.role == AgentMessageRole::Assistant)
+        {
+            return filtered;
+        }
+        let prompt = self.prompt();
+        if prompt.trim().is_empty() {
+            return Vec::new();
+        }
+        let summary = self
+            .activity_summary()
+            .unwrap_or_else(|| "[Completed with no text response]".to_owned());
+        vec![
+            AgentMessage::user(prompt),
+            AgentMessage::new(
+                AgentMessageRole::Assistant,
+                vec![AgentMessagePart::text(summary)],
+            ),
+        ]
     }
 
     fn interrupt(&mut self, notice: String) {
@@ -290,6 +432,20 @@ impl Workspace {
 }
 
 impl Chat {
+    fn model_history(&self) -> Vec<AgentMessage> {
+        self.turns
+            .iter()
+            .filter(|turn| {
+                matches!(
+                    turn.status,
+                    TurnStatus::Complete | TurnStatus::Incomplete(_)
+                ) && !turn.remote_image
+                    && turn.office_skill.is_none()
+            })
+            .flat_map(Turn::model_history)
+            .collect()
+    }
+
     fn title(&self) -> String {
         self.turns
             .first()
@@ -827,7 +983,18 @@ impl Desktop {
         } else {
             None
         };
-        let needs_image_store = attachment.is_some()
+        let resumed_attachment =
+            (!skill.needs_attachment() && skill.accepts_image_attachment() && attachment.is_none())
+                .then(|| {
+                    chat.turns.last().and_then(|last| {
+                        matches!(last.status, TurnStatus::Incomplete(_))
+                            .then(|| last.attachment.clone())
+                            .flatten()
+                    })
+                })
+                .flatten();
+        let image_for_model = attachment.clone().or(resumed_attachment);
+        let needs_image_store = image_for_model.is_some()
             || matches!(
                 skill,
                 Skill::EditImage | Skill::GenerateImage | Skill::AiImageEdit | Skill::Motion
@@ -844,8 +1011,7 @@ impl Desktop {
         };
         let attached_image = (!skill.needs_attachment())
             .then(|| {
-                attachment
-                    .clone()
+                image_for_model
                     .zip(store.clone())
                     .map(|(input, store)| ImageJob { store, input })
             })
@@ -856,16 +1022,7 @@ impl Desktop {
                 cx.notify();
                 return;
             };
-            let history: Vec<_> = chat
-                .turns
-                .iter()
-                .filter(|turn| {
-                    matches!(turn.status, TurnStatus::Complete)
-                        && !turn.remote_image
-                        && turn.office_skill.is_none()
-                })
-                .flat_map(Turn::model_history)
-                .collect();
+            let history = chat.model_history();
             let len = history.len();
             let job = crate::presentation::Job {
                 store,
@@ -882,16 +1039,7 @@ impl Desktop {
                 len,
             )
         } else if skill == Skill::Coding {
-            let history: Vec<_> = chat
-                .turns
-                .iter()
-                .filter(|turn| {
-                    matches!(turn.status, TurnStatus::Complete)
-                        && !turn.remote_image
-                        && turn.office_skill.is_none()
-                })
-                .flat_map(Turn::model_history)
-                .collect();
+            let history = chat.model_history();
             let len = history.len();
             let tools = match chat.project.clone() {
                 Some(root) => RunTools::Coding(crate::coding::Job {
@@ -925,16 +1073,7 @@ impl Desktop {
                 cx.notify();
                 return;
             };
-            let history: Vec<_> = chat
-                .turns
-                .iter()
-                .filter(|turn| {
-                    matches!(turn.status, TurnStatus::Complete)
-                        && !turn.remote_image
-                        && turn.office_skill.is_none()
-                })
-                .flat_map(Turn::model_history)
-                .collect();
+            let history = chat.model_history();
             let len = history.len();
             let job = crate::motion::Job {
                 store: motion_store,
@@ -1003,16 +1142,7 @@ impl Desktop {
                     .filter(|_| chat.file_tools)
                     .map_or(RunTools::None, RunTools::Project)
             };
-            let history: Vec<_> = chat
-                .turns
-                .iter()
-                .filter(|turn| {
-                    matches!(turn.status, TurnStatus::Complete)
-                        && !turn.remote_image
-                        && turn.office_skill.is_none()
-                })
-                .flat_map(Turn::model_history)
-                .collect();
+            let history = chat.model_history();
             let len = history.len();
             (
                 runtime::start_with_image(
@@ -2039,31 +2169,6 @@ impl Desktop {
             .pb_5()
             .gap_2()
             .flex_none()
-            .when_some(
-                self.run
-                    .as_ref()
-                    .filter(|run| !other && run.approval.is_none())
-                    .and_then(|run| run.progress),
-                |composer, progress| {
-                    composer.child(
-                        row()
-                            .px_3()
-                            .py_1()
-                            .rounded_lg()
-                            .bg(rgb(0xf6f6fa))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .gap_2()
-                            .child(Spinner::new().small().color(rgb(ACCENT).into()))
-                            .child(
-                                ShimmerText::new(progress)
-                                    .id("composer-progress-shimmer")
-                                    .text_xs()
-                                    .text_color(rgb(MUTED)),
-                            ),
-                    )
-                },
-            )
             .when_some(approval, |composer, approval| {
                 composer.child(self.approval_panel(approval, cx))
             })
@@ -2588,15 +2693,18 @@ impl Render for Desktop {
                         .child(div().text_color(rgb(MUTED)).child(hint)),
                 );
         }
-        let active_progress = self
-            .run
-            .as_ref()
-            .filter(|run| run.chat == self.active && run.approval.is_none())
+        let active_run = self.run.as_ref().filter(|run| run.chat == self.active);
+        let approval_pending = active_run.is_some_and(|run| run.approval.is_some());
+        let active_progress = active_run
+            .filter(|run| run.approval.is_none())
             .and_then(|run| run.progress);
         for (index, turn) in chat.turns.iter().enumerate() {
             let answer = turn.answer();
-            let running_label = matches!(turn.status, TurnStatus::Running)
-                .then(|| active_progress.unwrap_or("Thinking…"));
+            let running_label = if matches!(turn.status, TurnStatus::Running) && !approval_pending {
+                active_progress.or_else(|| answer.is_empty().then_some("Thinking…"))
+            } else {
+                None
+            };
             body = body.child(
                 column()
                     .w_full()
@@ -2682,26 +2790,23 @@ impl Render for Desktop {
                                     .selectable(true),
                                 )
                             })
-                            .when_some(
-                                running_label.filter(|_| answer.is_empty()),
-                                |col, stage| {
-                                    col.child(
-                                        row()
-                                            .gap_2()
-                                            .py_1()
-                                            .child(Spinner::new().small().color(rgb(ACCENT).into()))
-                                            .child(
-                                                ShimmerText::new(stage)
-                                                    .id(SharedString::from(format!(
-                                                        "turn-progress-{}-{index}",
-                                                        self.active
-                                                    )))
-                                                    .text_sm()
-                                                    .text_color(rgb(MUTED)),
-                                            ),
-                                    )
-                                },
-                            ),
+                            .when_some(running_label, |col, stage| {
+                                col.child(
+                                    row()
+                                        .gap_2()
+                                        .py_1()
+                                        .child(Spinner::new().small().color(rgb(ACCENT).into()))
+                                        .child(
+                                            ShimmerText::new(stage)
+                                                .id(SharedString::from(format!(
+                                                    "turn-progress-{}-{index}",
+                                                    self.active
+                                                )))
+                                                .text_sm()
+                                                .text_color(rgb(MUTED)),
+                                        ),
+                                )
+                            }),
                     )
                     .when(
                         turn.office_skill == Some(Skill::Excel)
@@ -2928,6 +3033,80 @@ mod tests {
         assert!(super::extract_pasted_image_paths("https://example.com/pic.png").is_empty());
         let mixed = format!("{}\nnot a file", uri);
         assert!(super::extract_pasted_image_paths(&mixed).is_empty());
+    }
+
+    #[test]
+    fn incomplete_turn_preserves_prompt_and_coding_progress_in_model_history() {
+        use crate::coding::{CodingActivity, CommandOutcome, FileDiffAction, FileDiffPreview};
+        let chat = Chat {
+            turns: vec![
+                Turn {
+                    messages: vec![
+                        loccle::AgentMessage::user("Cek alur order IGD"),
+                        loccle::AgentMessage::new(
+                            loccle::AgentMessageRole::Assistant,
+                            vec![loccle::AgentMessagePart::text("Masuk ke tabel transfer.")],
+                        ),
+                    ],
+                    status: TurnStatus::Complete,
+                    attachment: None,
+                    images: Vec::new(),
+                    motions: Vec::new(),
+                    remote_image: false,
+                    office_skill: None,
+                    documents: vec![],
+                    decks: vec![],
+                    coding_events: vec![],
+                    streaming: String::new(),
+                },
+                Turn {
+                    messages: vec![loccle::AgentMessage::user(
+                        "Tambahkan kondisi pasien sebelum ditransfer",
+                    )],
+                    status: TurnStatus::Incomplete("Provider request failed.".into()),
+                    attachment: None,
+                    images: Vec::new(),
+                    motions: Vec::new(),
+                    remote_image: false,
+                    office_skill: None,
+                    documents: vec![],
+                    decks: vec![],
+                    coding_events: vec![
+                        CodingActivity::PatchApplied {
+                            diffs: vec![FileDiffPreview {
+                                path: "app/Models/Transfer.php".into(),
+                                action: FileDiffAction::Update,
+                                unified_diff: String::new(),
+                                added: 4,
+                                removed: 1,
+                            }],
+                        },
+                        CodingActivity::CommandRuns(vec![CommandOutcome {
+                            command: "git diff --check; git status --short".into(),
+                            success: true,
+                            output: "M app/Models/Transfer.php".into(),
+                            error: None,
+                        }]),
+                    ],
+                    streaming: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let history = chat.model_history();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[0].role, loccle::AgentMessageRole::User);
+        assert_eq!(history[1].role, loccle::AgentMessageRole::Assistant);
+        assert_eq!(history[2].role, loccle::AgentMessageRole::User);
+        assert_eq!(
+            history[2].text(),
+            "Tambahkan kondisi pasien sebelum ditransfer"
+        );
+        assert_eq!(history[3].role, loccle::AgentMessageRole::Assistant);
+        let summary = history[3].text();
+        assert!(summary.contains("app/Models/Transfer.php"));
+        assert!(summary.contains("git diff --check; git status --short"));
+        assert!(summary.contains("Provider request failed."));
     }
 
     #[test]
