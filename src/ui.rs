@@ -186,8 +186,6 @@ struct Chat {
     #[serde(default)]
     coding_checkpoints: bool,
     #[serde(skip)]
-    coding_auto_read: bool,
-    #[serde(skip)]
     artifact_notice: Option<String>,
     #[serde(skip)]
     scroll: ScrollHandle,
@@ -735,7 +733,6 @@ impl Desktop {
             let tools = match chat.project.clone() {
                 Some(root) => RunTools::Coding(crate::coding::Job {
                     root,
-                    auto_read: chat.coding_auto_read,
                     checkpoints: chat.coding_checkpoints,
                 }),
                 None => RunTools::CodingChat,

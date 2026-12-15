@@ -328,14 +328,6 @@ fn run(
                 .push(loccle::core::apply_patch_tool_with_options(fs_opts).arced());
             config.tools.push(loccle::core::run_commands_tool().arced());
 
-            if !job.auto_read {
-                config
-                    .tool_policies
-                    .insert("read_files".into(), ToolPolicy::require_approval());
-                config
-                    .tool_policies
-                    .insert("search_codebase".into(), ToolPolicy::require_approval());
-            }
             config
                 .tool_policies
                 .insert("apply_patch".into(), ToolPolicy::require_approval());
@@ -957,7 +949,6 @@ mod tests {
             "Update app.txt".into(),
             RunTools::Coding(coding::Job {
                 root: project.clone(),
-                auto_read: true,
                 checkpoints: false,
             }),
         )
@@ -1003,7 +994,6 @@ mod tests {
             "Update app.txt and verify".into(),
             RunTools::Coding(coding::Job {
                 root: project.clone(),
-                auto_read: true,
                 checkpoints: true,
             }),
         )
@@ -1079,7 +1069,6 @@ mod tests {
             "Edit outside file".into(),
             RunTools::Coding(coding::Job {
                 root: project.clone(),
-                auto_read: true,
                 checkpoints: false,
             }),
         )

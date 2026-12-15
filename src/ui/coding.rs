@@ -168,24 +168,6 @@ impl Desktop {
                         row()
                             .flex_wrap()
                             .gap_1()
-                            .child(
-                                pill(
-                                    "coding-auto-read",
-                                    chat.coding_auto_read,
-                                    if chat.coding_auto_read {
-                                        "Auto-read: On"
-                                    } else {
-                                        "Auto-read: Off"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        let chat = &mut view.chats[view.active];
-                                        chat.coding_auto_read = !chat.coding_auto_read;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
                             .when(has_git, |line| {
                                 line.child(
                                     pill(
@@ -219,7 +201,7 @@ impl Desktop {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Patches and shell commands always require approval."),
+                            .child("Reads and searches run automatically inside the project folder. Patches and shell commands always require approval."),
                     );
                 if self.provider.profile().is_none() {
                     panel =

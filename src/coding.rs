@@ -95,7 +95,6 @@ pub enum ApprovalPreview {
 #[derive(Clone, Debug)]
 pub struct Job {
     pub root: PathBuf,
-    pub auto_read: bool,
     pub checkpoints: bool,
 }
 
