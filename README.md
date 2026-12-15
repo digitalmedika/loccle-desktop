@@ -54,6 +54,10 @@ workspace at a time.
 - Use **Search conversations** to filter chats by message text or project path.
   If a folder has moved, open one of its conversations and choose **Reconnect**.
 - Press **Enter** to send a message or **Shift + Enter** to insert a line break.
+- Keyboard shortcuts: `Ctrl + N` (new chat), `Ctrl + K` (search conversations),
+  `Ctrl + B` (toggle sidebar / drawer), `Ctrl + ,` (Provider settings),
+  `Ctrl + /` (skill picker), `Ctrl + Enter` (send in any skill), `Esc` (close
+  menus, drawer, or settings).
 - Select **Stop** to cancel a response. One response can run at a time.
   If you switch chats, **View active chat** takes you back to the running one.
 
@@ -170,6 +174,28 @@ before writing, and run approved verification commands.
   checkpoints** to capture a private pre-turn snapshot (without touching
   `git stash list`) and restore the workspace to that checkpoint from the turn
   card if `HEAD` has not moved.
+
+## Linux packaging and diagnostics
+
+Check local dependencies and provider configuration from a terminal without
+opening a window:
+
+```sh
+cargo run --locked -- --check-deps
+```
+
+Build a distributable Linux archive (release binary, `.desktop` launcher,
+scalable SVG icon, and `install.sh` / `uninstall.sh` for `~/.local`):
+
+```sh
+./packaging/linux/build-linux-bundle.sh
+```
+
+The archive is written to `dist/loccle-desktop-<version>-linux-<arch>.tar.gz`
+with a `.sha256` checksum. Extract it and run `./install.sh` to install under
+`~/.local` (or set `PREFIX=/your/prefix`). A clean installation opens directly
+in Chat; missing optional tools (`ffmpeg`, `git`) report specific install
+guidance in Settings and `--check-deps` while keeping unrelated skills usable.
 
 ## Verify
 

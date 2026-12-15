@@ -321,14 +321,22 @@ impl Desktop {
             .when(shown, |card| match self.storage.as_ref() {
                 Some(storage) => {
                     let store = storage.artifacts();
-                    card.child(
+                    let compare = if self.narrow_window {
+                        column()
+                            .gap_2()
+                            .when_some(source, |col, source| {
+                                col.child(show_image("Before", store.path(source)))
+                            })
+                            .child(show_image("After", store.path(output)))
+                    } else {
                         row()
                             .items_start()
                             .when_some(source, |row, source| {
                                 row.child(show_image("Before", store.path(source)))
                             })
-                            .child(show_image("After", store.path(output))),
-                    )
+                            .child(show_image("After", store.path(output)))
+                    };
+                    card.child(compare)
                 }
                 None => card,
             })

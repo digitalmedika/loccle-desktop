@@ -1,15 +1,18 @@
 # Loccle Desktop — Development Plan
 
-**Status** · December 15, 2026. Phases 0–6 are implemented.
+**Status** · December 15, 2026. Phases 0–7 are implemented.
 
 The Linux preview uses the Loccle SDK with a saved provider profile or
 environment settings. An unconfigured installation uses the local demo.
 The app restores chat history, project folders, drafts, and the last selected
-chat. Sidebar search and project reconnection are available. Users can enable
-workspace file reads per project conversation and approve or deny each read.
+chat, migrating `v1` workspaces to `v2`, cleaning up stale staging directories
+after abrupt exits, and backing up damaged workspace files for clean recovery.
+Sidebar search, project reconnection, keyboard shortcuts, and narrow-window
+drawer/overlay layouts are available. Users can enable workspace file reads per
+project conversation and approve or deny each read.
 Keys entered in the profile screen are held for the current launch.
 Built-in General, Edit Image, Generate Image, AI Edit, Motion, Excel, Word, and
-Coding skills are selectable per conversation.
+Coding skills are selectable per conversation from a compact skill picker.
 Edit Image processes one attachment locally through the SDK tool interface,
 with a before-and-after preview in the conversation and export to a new file.
 Generate Image and AI Edit use a separate GPT Image-compatible provider.
@@ -29,7 +32,10 @@ Coding provides workspace-scoped project tools (`read_files`,
 mandatory patch and command approvals, pass/fail command output cards, and
 optional Git checkpoints with restore when inside a Git repository. Standalone
 Chat keeps filesystem and shell tools disabled.
-See [README.md](README.md) for startup and verification instructions.
+Linux packaging assets (`packaging/linux/`), `--check-deps` diagnostics, and
+in-app capability status show specific guidance for missing optional tools
+without blocking unrelated skills.
+See [README.md](README.md) for startup, packaging, and verification instructions.
 
 Loccle Desktop is a general-purpose AI assistant built with Rust, GPUI Kit, and
 the Loccle SDK. Users can start a **Chat** immediately or add a folder under
@@ -265,7 +271,7 @@ design. All skills in section 3 are part of the product roadmap.
 | [x] 4 · Excel and Word | Use a bounded local OOXML worker for existing cell values, simple paragraphs and new reports. Review text changes before export. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |
 | [x] 5 · Motion | Implement a simple timeline, rendering, preview, export, and cancellation. | Two images and a title produce a playable five-second clip. Stop removes partial files. |
 | [x] 6 · Coding | Add project tools, diffs, patch and command approvals, and optional checkpoints. | Rejecting a patch leaves files unchanged. Approving it applies the reviewed changes and shows test results. |
-| [ ] 7 · Distribution | Package for Linux first. Check dependencies, migrations, recovery, keyboard access, and small windows. | A clean installation opens Chat. Missing dependencies show specific guidance and leave unrelated skills available. |
+| [x] 7 · Distribution | Package for Linux first. Check dependencies, migrations, recovery, keyboard access, and small windows. | A clean installation opens Chat. Missing dependencies show specific guidance and leave unrelated skills available. |
 
 ### Testing throughout development
 

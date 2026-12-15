@@ -9,7 +9,7 @@ use crate::{
     artifacts::{ImageFile, ImageJob},
     media::{ImageProvider, ImageSize, MediaJob},
     skills::Skill,
-    storage::Storage,
+    storage::{CURRENT_WORKSPACE_VERSION, LoadOutcome, Storage},
 };
 use gpui_kit::{
     base::Disableable,
@@ -33,11 +33,43 @@ const ACCENT: u32 = 0x6155cc;
 const PALE: u32 = 0xebe9fc;
 const LINE: u32 = 0xe5e6ec;
 
+gpui_kit::actions!(
+    loccle_desktop,
+    [
+        NewChat,
+        FocusSearch,
+        ToggleSidebar,
+        ToggleSettings,
+        ToggleSkillMenu,
+        SubmitMessage,
+        DismissOverlay,
+    ]
+);
+
+pub fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-n", NewChat, None),
+        KeyBinding::new("ctrl-k", FocusSearch, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-,", ToggleSettings, None),
+        KeyBinding::new("ctrl-/", ToggleSkillMenu, None),
+        KeyBinding::new("ctrl-enter", SubmitMessage, None),
+        KeyBinding::new("escape", DismissOverlay, None),
+    ]);
+}
+
 fn icon(name: &'static str, color: u32, width: f32) -> impl IntoElement {
     svg()
         .path(format!("icons/{name}.svg"))
         .size(px(width))
         .text_color(rgb(color))
+        .flex_none()
+}
+
+fn brand_logo(width: f32) -> impl IntoElement {
+    img("loccle.svg")
+        .size(px(width))
+        .object_fit(ObjectFit::Contain)
         .flex_none()
 }
 
@@ -170,11 +202,33 @@ struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: CURRENT_WORKSPACE_VERSION,
             profile: None,
             chats: vec![Chat::default()],
             active: 0,
         }
+    }
+}
+
+impl Workspace {
+    fn migrate(version: u32, mut raw: serde_json::Value) -> Result<Self, String> {
+        if version == 1
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.insert(
+                "version".into(),
+                serde_json::Value::from(CURRENT_WORKSPACE_VERSION),
+            );
+        }
+        let mut workspace: Self = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+        workspace.version = CURRENT_WORKSPACE_VERSION;
+        if workspace.chats.is_empty() {
+            workspace.chats.push(Chat::default());
+        }
+        if workspace.active >= workspace.chats.len() {
+            workspace.active = workspace.chats.len() - 1;
+        }
+        Ok(workspace)
     }
 }
 
@@ -247,6 +301,9 @@ pub struct Desktop {
     expanded_diff: Option<(usize, usize)>,
     restoring_checkpoint: bool,
     skill_menu_open: bool,
+    sidebar_visible: bool,
+    compact_drawer_open: bool,
+    narrow_window: bool,
     storage: Option<Storage>,
     storage_error: Option<String>,
     draft_save: Option<Task<()>>,
@@ -260,14 +317,28 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, provider: Provider) -> Self {
-        let (storage, workspace, storage_error) = match Storage::open().and_then(|storage| {
-            let workspace: Workspace = storage.load()?.unwrap_or_default();
-            if workspace.version != 1 || workspace.active >= workspace.chats.len() {
-                return Err(std::io::Error::other("Unsupported or invalid workspace"));
+        let (storage, workspace, storage_error) = match Storage::open() {
+            Ok(storage) => {
+                let _ = storage.cleanup_stale_staging();
+                match storage.load_or_recover(Workspace::migrate) {
+                    Ok(LoadOutcome::Clean) => (Some(storage), Workspace::default(), None),
+                    Ok(LoadOutcome::Loaded(workspace)) => (Some(storage), workspace, None),
+                    Ok(LoadOutcome::Migrated { workspace, .. }) => (Some(storage), workspace, None),
+                    Ok(LoadOutcome::Recovered { backup, reason }) => (
+                        Some(storage),
+                        Workspace::default(),
+                        Some(format!(
+                            "Recovered into a fresh workspace ({reason}). Backup saved to {}.",
+                            backup.display()
+                        )),
+                    ),
+                    Err(error) => (
+                        None,
+                        Workspace::default(),
+                        Some(format!("History storage unavailable. {error}")),
+                    ),
+                }
             }
-            Ok((storage, workspace))
-        }) {
-            Ok((storage, workspace)) => (Some(storage), workspace, None),
             Err(error) => (
                 None,
                 Workspace::default(),
@@ -354,6 +425,9 @@ impl Desktop {
             expanded_diff: None,
             restoring_checkpoint: false,
             skill_menu_open: false,
+            sidebar_visible: true,
+            compact_drawer_open: false,
+            narrow_window: false,
             storage,
             storage_error,
             draft_save: None,
@@ -379,7 +453,7 @@ impl Desktop {
         }
         self.storage_error = storage
             .save(&Snapshot {
-                version: 1,
+                version: CURRENT_WORKSPACE_VERSION,
                 profile: &self.profile,
                 chats: &self.chats,
                 active: self.active,
@@ -391,8 +465,30 @@ impl Desktop {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skill_menu_open = false;
+        self.compact_drawer_open = false;
         self.settings = Some(ProviderForm::new(window, cx, self.provider.profile()));
         cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.narrow_window {
+            self.compact_drawer_open = !self.compact_drawer_open;
+        } else {
+            self.sidebar_visible = !self.sidebar_visible;
+        }
+        cx.notify();
+    }
+
+    fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.skill_menu_open {
+            self.skill_menu_open = false;
+            cx.notify();
+        } else if self.compact_drawer_open {
+            self.compact_drawer_open = false;
+            cx.notify();
+        } else if self.settings.is_some() {
+            self.close_settings(window, cx);
+        }
     }
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -447,6 +543,7 @@ impl Desktop {
         self.playing_motion = None;
         self.expanded_diff = None;
         self.skill_menu_open = false;
+        self.compact_drawer_open = false;
         self.settings = None;
         self.error = None;
         let draft = self.chats[index].draft.clone();
@@ -986,7 +1083,7 @@ impl Desktop {
                     .py_3()
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
-                    .child(icon("aperture", ACCENT, 26.))
+                    .child(brand_logo(26.))
                     .child("Loccle"),
             )
             .child(
@@ -1127,10 +1224,16 @@ impl Desktop {
             Ok(p) => (true, format!("{} · {}", p.model(), p.destination())),
             Err(err) => (false, (*err).to_owned()),
         };
-        let (ffmpeg_ok, ffmpeg_detail) = match crate::motion::ffmpeg_status() {
-            Ok(enc) => (true, format!("Ready · {enc} encoder available")),
-            Err(err) => (false, err.to_owned()),
-        };
+        let local_deps = crate::diagnostics::collect_local_dependencies();
+        let shortcuts: [(&str, &str); 7] = [
+            ("Ctrl + N", "New standalone chat"),
+            ("Ctrl + K", "Search conversations"),
+            ("Ctrl + B", "Toggle sidebar"),
+            ("Ctrl + ,", "Open or close Provider settings"),
+            ("Ctrl + /", "Toggle skill picker"),
+            ("Ctrl + Enter", "Send message (any skill)"),
+            ("Esc", "Close active menu, drawer, or settings"),
+        ];
 
         let form_id_entity = form.id.clone();
 
@@ -1392,13 +1495,55 @@ impl Desktop {
                                     .child("Services & local capabilities"),
                             )
                             .child(status_row("Image provider", img_ok, img_detail))
-                            .child(status_row("Motion (FFmpeg)", ffmpeg_ok, ffmpeg_detail))
-                            .child(status_row(
-                                "Office (Excel & Word)",
-                                true,
-                                "Native Rust OOXML worker · no Python or LibreOffice required"
-                                    .into(),
-                            )),
+                            .children(local_deps.into_iter().map(|dep| {
+                                let detail = match dep.guidance {
+                                    Some(guide) => format!("{} — {guide}", dep.detail),
+                                    None => dep.detail,
+                                };
+                                status_row(dep.name, dep.available, detail)
+                            })),
+                    )
+                    .child(
+                        column()
+                            .w_full()
+                            .max_w(px(600.))
+                            .bg(white())
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .p_5()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .mb_1()
+                                    .child(icon("keyboard", ACCENT, 15.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Keyboard shortcuts"),
+                                    ),
+                            )
+                            .children(shortcuts.into_iter().map(|(keys, desc)| {
+                                row()
+                                    .justify_between()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .child(div().text_color(rgb(MUTED)).child(desc))
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(0xf6f6fa))
+                                            .border_1()
+                                            .border_color(rgb(LINE))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(INK))
+                                            .child(keys),
+                                    )
+                            })),
                     ),
             )
     }
@@ -1416,10 +1561,11 @@ impl Desktop {
     }
 
     fn skill_picker_panel(&self, active_skill: Skill, cx: &Context<Self>) -> impl IntoElement {
+        let cols = if self.narrow_window { 1 } else { 2 };
         let mut grid = column().gap_2();
-        for pair in Skill::ALL.chunks(2) {
+        for chunk in Skill::ALL.chunks(cols) {
             let mut line = row().gap_2();
-            for &skill in pair {
+            for &skill in chunk {
                 let selected = skill == active_skill;
                 line = line.child(
                     row()
@@ -1631,7 +1777,8 @@ impl Desktop {
         column()
             .w_full()
             .max_w(px(760.))
-            .px_6()
+            .when(self.narrow_window, |c| c.px_3())
+            .when(!self.narrow_window, |c| c.px_6())
             .pb_5()
             .gap_2()
             .flex_none()
@@ -1910,17 +2057,106 @@ impl Desktop {
     }
 }
 
+impl Desktop {
+    fn sidebar_toggle_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let open = if self.narrow_window {
+            self.compact_drawer_open
+        } else {
+            self.sidebar_visible
+        };
+        div()
+            .id("toggle-sidebar")
+            .cursor_pointer()
+            .p_1()
+            .rounded_md()
+            .hover(|h| h.bg(rgb(0xf0f0f5)))
+            .child(icon(
+                if open {
+                    "panel-left-close"
+                } else {
+                    "panel-left-open"
+                },
+                MUTED,
+                16.,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+    }
+
+    fn bind_root_actions(&self, root: Div, cx: &Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &NewChat, window, cx| {
+            this.new_chat(None, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+            if this.narrow_window {
+                this.compact_drawer_open = true;
+            } else {
+                this.sidebar_visible = true;
+            }
+            this.search.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+            this.toggle_sidebar(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+            if this.settings.is_some() {
+                this.close_settings(window, cx);
+            } else if this.run.is_none() {
+                this.open_settings(window, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSkillMenu, _, cx| {
+            if this.run.is_none() && this.settings.is_none() {
+                this.skill_menu_open = !this.skill_menu_open;
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &SubmitMessage, window, cx| {
+            if this.settings.is_none() && this.run.is_none() {
+                this.send(window, cx);
+            }
+        }))
+        .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+            this.dismiss_overlays(window, cx);
+        }))
+    }
+}
+
 impl Render for Desktop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.narrow_window = window.viewport_size().width < px(760.);
+        let docked_sidebar = !self.narrow_window && self.sidebar_visible;
+        let overlay_sidebar = self.narrow_window && self.compact_drawer_open;
+
         if let Some(form) = &self.settings {
-            return div()
+            let root = div()
+                .relative()
                 .size_full()
                 .flex()
                 .bg(white())
                 .text_color(rgb(INK))
                 .text_sm()
-                .child(self.sidebar(cx))
-                .child(self.settings_panel(form, cx));
+                .when(docked_sidebar, |el| el.child(self.sidebar(cx)))
+                .child(self.settings_panel(form, cx))
+                .when(overlay_sidebar, |el| {
+                    el.child(
+                        div()
+                            .id("sidebar-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .bg(rgba(0x16182266))
+                            .child(self.sidebar(cx))
+                            .child(div().flex_1().h_full().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.compact_drawer_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                });
+            return self.bind_root_actions(root, cx);
         }
         let chat = &self.chats[self.active];
         let model_label = if chat.skill.uses_image_provider() {
@@ -1962,7 +2198,7 @@ impl Render for Desktop {
                         .p_4()
                         .rounded_2xl()
                         .bg(rgb(PALE))
-                        .child(icon("aperture", ACCENT, 36.)),
+                        .child(brand_logo(36.)),
                 )
                 .child(
                     column()
@@ -2004,7 +2240,7 @@ impl Render for Desktop {
                                 .child(
                                     row()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(icon("aperture", ACCENT, 20.))
+                                        .child(brand_logo(20.))
                                         .child("Loccle"),
                                 )
                                 .child(turn.answer()),
@@ -2038,13 +2274,14 @@ impl Render for Desktop {
                         ),
                 );
         }
-        div()
+        let root = div()
+            .relative()
             .size_full()
             .flex()
             .bg(white())
             .text_color(rgb(INK))
             .text_sm()
-            .child(self.sidebar(cx))
+            .when(docked_sidebar, |el| el.child(self.sidebar(cx)))
             .child(
                 column()
                     .flex_1()
@@ -2054,7 +2291,8 @@ impl Render for Desktop {
                         row()
                             .w_full()
                             .h_16()
-                            .px_6()
+                            .when(self.narrow_window, |r| r.px_3())
+                            .when(!self.narrow_window, |r| r.px_6())
                             .justify_between()
                             .border_b_1()
                             .border_color(rgb(LINE))
@@ -2063,6 +2301,7 @@ impl Render for Desktop {
                                 row()
                                     .flex_1()
                                     .min_w_0()
+                                    .child(self.sidebar_toggle_button(cx))
                                     .when(chat.project.is_some(), |r| {
                                         r.child(icon("folder-open", ACCENT, 16.))
                                     })
@@ -2084,7 +2323,11 @@ impl Render for Desktop {
                                     .rounded_full()
                                     .px_3()
                                     .py_1()
-                                    .max_w(px(280.))
+                                    .max_w(if self.narrow_window {
+                                        px(170.)
+                                    } else {
+                                        px(280.)
+                                    })
                                     .when(self.run.is_none(), |el| {
                                         el.cursor_pointer().hover(|h| h.bg(rgb(0xe0dcfb))).on_click(
                                             cx.listener(|this, _, window, cx| {
@@ -2123,6 +2366,25 @@ impl Render for Desktop {
                     .child(body)
                     .child(self.composer(cx)),
             )
+            .when(overlay_sidebar, |el| {
+                el.child(
+                    div()
+                        .id("sidebar-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .bg(rgba(0x16182266))
+                        .child(self.sidebar(cx))
+                        .child(div().flex_1().h_full().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.compact_drawer_open = false;
+                                cx.notify();
+                            }),
+                        )),
+                )
+            });
+        self.bind_root_actions(root, cx)
     }
 }
 
@@ -2175,6 +2437,38 @@ mod tests {
         assert_eq!(chat.turns[0].prompt(), "First message");
         assert!(matches!(chat.turns[0].status, TurnStatus::Running));
         assert!(chat.turns[0].streaming.is_empty());
+    }
+
+    #[test]
+    fn workspace_migrates_v1_and_recovers_invalid_active_index() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("workspace.json"),
+            r#"{"version":1,"profile":null,"chats":[{"project":null,"turns":[],"draft":"legacy draft"}],"active":5}"#,
+        )
+        .unwrap();
+        let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
+        let outcome = storage.load_or_recover(Workspace::migrate).unwrap();
+        match outcome {
+            crate::storage::LoadOutcome::Migrated {
+                workspace,
+                from_version,
+            } => {
+                assert_eq!(from_version, 1);
+                assert_eq!(workspace.version, crate::storage::CURRENT_WORKSPACE_VERSION);
+                assert_eq!(workspace.active, 0);
+                assert_eq!(workspace.chats[0].draft, "legacy draft");
+            }
+            _ => panic!("Expected migrated workspace"),
+        }
+        // Empty chats list also normalizes cleanly
+        let normalized = Workspace::migrate(
+            crate::storage::CURRENT_WORKSPACE_VERSION,
+            serde_json::json!({"version":2,"chats":[],"active":0}),
+        )
+        .unwrap();
+        assert_eq!(normalized.chats.len(), 1);
+        assert_eq!(normalized.active, 0);
     }
 
     #[test]
@@ -2303,9 +2597,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
         gpui_kit::application()
-            .with_assets(gpui_kit::assets::AllAssets)
+            .with_assets(crate::AppAssets)
             .run(move |cx| {
                 gpui_kit::init(cx);
+                super::register_keybindings(cx);
                 let open = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| {
                         Desktop::with_workspace(
@@ -2544,12 +2839,24 @@ mod tests {
                         });
                         view.expanded_diff = Some((turn_idx, 0));
                         view.skill_menu_open = true;
+                        view.narrow_window = true;
+                        view.compact_drawer_open = true;
                         view.save(cx);
                         cx.notify();
                     });
                     cx.background_executor()
                         .timer(Duration::from_millis(250))
                         .await;
+                    window
+                        .update(cx, |_, window, cx| {
+                            desktop.update(cx, |view, cx| {
+                                view.dismiss_overlays(window, cx);
+                                assert!(!view.skill_menu_open);
+                                view.dismiss_overlays(window, cx);
+                                assert!(!view.compact_drawer_open);
+                            });
+                        })
+                        .unwrap();
                     cx.update(|cx| cx.quit());
                 })
                 .detach();

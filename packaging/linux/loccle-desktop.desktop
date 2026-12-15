@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Loccle
+GenericName=AI Desktop Assistant
+Comment=General-purpose desktop AI assistant for chat, images, motion, Office, and coding
+Exec=loccle-desktop
+Icon=loccle-desktop
+Terminal=false
+Categories=Utility;Office;Development;
+Keywords=AI;Chat;Assistant;Images;Motion;Excel;Word;Coding;
+StartupWMClass=loccle-desktop
+StartupNotify=true
