@@ -172,6 +172,10 @@ impl Desktop {
         if chat.attachment.is_none() && !missing_model {
             return None;
         }
+        let thumb_path = chat
+            .attachment
+            .as_ref()
+            .and_then(|image| self.storage.as_ref().map(|s| s.artifacts().path(image)));
         Some(
             column()
                 .gap_1()
@@ -185,7 +189,20 @@ impl Desktop {
                             .border_1()
                             .border_color(rgb(LINE))
                             .text_xs()
-                            .child(icon("image", ACCENT, 14.))
+                            .when_some(thumb_path.clone(), |r, path| {
+                                r.child(
+                                    div()
+                                        .size(px(32.))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .bg(rgb(0xe8e8f0))
+                                        .flex_none()
+                                        .child(img(path).size_full().object_fit(ObjectFit::Cover)),
+                                )
+                            })
+                            .when(thumb_path.is_none(), |r| {
+                                r.child(icon("image", ACCENT, 14.))
+                            })
                             .child(div().flex_1().truncate().child(format!(
                                 "{} · {} × {}",
                                 image.name, image.width, image.height

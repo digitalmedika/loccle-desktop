@@ -56,8 +56,12 @@ workspace at a time.
 - Press **Enter** to send a message or **Shift + Enter** to insert a line break.
 - Keyboard shortcuts: `Ctrl + N` (new chat), `Ctrl + K` (search conversations),
   `Ctrl + B` (toggle sidebar / drawer), `Ctrl + ,` (Provider settings),
-  `Ctrl + /` (skill picker), `Ctrl + Enter` (send in any skill), `Esc` (close
-  menus, drawer, or settings).
+  `Ctrl + /` (skill picker), `Ctrl + V` (paste image from clipboard),
+  `Ctrl + Enter` (send in any skill), `Esc` (close menus, drawer, or settings).
+- Attach an image via **Attach image**, drag-and-drop, or `Ctrl + V` from the
+  clipboard in **General**, **Coding**, **PowerPoint**, **Edit Image**,
+  **AI Edit**, and **Motion**. Vision-capable chat models inspect attached
+  screenshots or images directly via the `read_attached_image` tool.
 - Select **Stop** to cancel a response. One response can run at a time.
   If you switch chats, **View active chat** takes you back to the running one.
 

@@ -156,6 +156,57 @@ fn configure_image(
     Ok(())
 }
 
+fn configure_attached_image(config: &mut AgentConfig, job: ImageJob) {
+    let note = format!(
+        "The user attached an image to this message: {} ({} × {} px). Call `read_attached_image` to inspect the image visually before answering.",
+        job.input.name, job.input.width, job.input.height
+    );
+    config.system_prompt = Some(match config.system_prompt.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{note}"),
+        _ => note,
+    });
+    config
+        .tool_policies
+        .insert("read_attached_image".into(), ToolPolicy::auto_approved());
+    config.tools.push(
+        loccle::create_tool(
+            "read_attached_image",
+            "Read the image attached by the user to the current message so you can inspect it visually.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            move |_args: serde_json::Value, _ctx| {
+                let job = job.clone();
+                async move {
+                    let (bytes, mime, _) = tokio::task::spawn_blocking(move || {
+                        job.store
+                            .read_upload(&job.input)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
+                    use base64::Engine as _;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    Ok::<_, String>(serde_json::json!([
+                        {
+                            "type": "text",
+                            "text": format!("Attached image loaded ({mime}).")
+                        },
+                        {
+                            "type": "image",
+                            "mediaType": mime,
+                            "data": encoded
+                        }
+                    ]))
+                }
+            },
+        )
+        .arced(),
+    );
+}
+
 // A dedicated channel per run prevents late updates from reaching another chat.
 pub fn start(
     provider: Provider,
@@ -163,24 +214,36 @@ pub fn start(
     prompt: String,
     tools: RunTools,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
+    start_with_image(provider, history, prompt, tools, None)
+}
+
+pub fn start_with_image(
+    provider: Provider,
+    history: Vec<AgentMessage>,
+    prompt: String,
+    tools: RunTools,
+    attached_image: Option<ImageJob>,
+) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
+    let is_demo = provider.profile().is_none();
     let tools = match tools {
         RunTools::Office(_)
         | RunTools::Image(_)
         | RunTools::Motion(_)
         | RunTools::Presentation(_)
         | RunTools::Coding(_)
-            if provider.profile().is_none() =>
+            if is_demo =>
         {
             return Err(std::io::Error::other(
                 "Configure a model with tool calling to use this skill.",
             ));
         }
-        RunTools::Project(_) if provider.profile().is_none() => RunTools::None,
+        RunTools::Project(_) if is_demo => RunTools::None,
         tools => tools,
     };
-    launch(config, prompt, tools)
+    let attached_image = if is_demo { None } else { attached_image };
+    launch_with_image(config, prompt, tools, attached_image)
 }
 
 pub fn start_media(
@@ -216,18 +279,28 @@ pub fn start_media(
     Ok((stop, rx))
 }
 
+#[cfg(test)]
 fn launch(
     config: AgentConfig,
     prompt: String,
     tools: RunTools,
+) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
+    launch_with_image(config, prompt, tools, None)
+}
+
+fn launch_with_image(
+    config: AgentConfig,
+    prompt: String,
+    tools: RunTools,
+    attached_image: Option<ImageJob>,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let (tx, rx) = async_channel::unbounded();
     let (stop, cancel) = oneshot::channel();
     std::thread::Builder::new()
         .name("loccle-agent".into())
         .spawn(move || {
-            let outcome =
-                run(config, prompt, tools, cancel, tx.clone()).unwrap_or_else(Update::Error);
+            let outcome = run(config, prompt, tools, attached_image, cancel, tx.clone())
+                .unwrap_or_else(Update::Error);
             let _ = tx.try_send(outcome);
         })?;
     Ok((stop, rx))
@@ -237,6 +310,7 @@ fn run(
     mut config: AgentConfig,
     prompt: String,
     tools: RunTools,
+    attached_image: Option<ImageJob>,
     mut cancel: oneshot::Receiver<()>,
     tx: async_channel::Sender<Update>,
 ) -> Result<Update, String> {
@@ -417,6 +491,9 @@ fn run(
             }));
         }
     }
+    if let Some(image_job) = attached_image {
+        configure_attached_image(&mut config, image_job);
+    }
     let mut agent = Agent::new(config).map_err(|_| "Check provider configuration".to_string())?;
     let sub_diffs = Arc::clone(&pending_diffs);
     let sub_rejected = Arc::clone(&rejected_calls);
@@ -434,6 +511,7 @@ fn run(
                 "edit_office" => "Updating document…",
                 "render_motion" => "Rendering motion clip…",
                 "create_presentation" => "Generating PowerPoint deck…",
+                "read_attached_image" => "Inspecting attached image…",
                 _ => "Running tool…",
             };
             let _ = tx.try_send(Update::Progress(stage));
@@ -1371,6 +1449,98 @@ mod tests {
         assert_eq!(deck.slides.len(), 2);
         assert_eq!(deck.theme, DeckTheme::Emerald);
         assert!(store.path(deck.id).is_file());
+    }
+
+    #[test]
+    fn attached_image_exposes_multimodal_read_attached_image_tool() {
+        use crate::artifacts::ImageStore;
+        use std::sync::Arc;
+
+        struct InspectImageModel;
+        impl AgentModel for InspectImageModel {
+            fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+                assert!(
+                    request
+                        .tools
+                        .iter()
+                        .any(|t| t.name == "read_attached_image")
+                );
+                assert!(
+                    request
+                        .system_prompt
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("read_attached_image")
+                );
+                let tool_msg = request
+                    .messages
+                    .iter()
+                    .find(|m| m.role == loccle::AgentMessageRole::Tool);
+                let (event, reason) = if let Some(msg) = tool_msg {
+                    let output = &msg.tool_results().next().unwrap().output;
+                    assert_eq!(output[1]["type"], "image");
+                    assert_eq!(output[1]["mediaType"], "image/png");
+                    assert!(!output[1]["data"].as_str().unwrap_or_default().is_empty());
+                    (
+                        AgentModelEvent::TextDelta {
+                            text: "I see the red square.".into(),
+                        },
+                        AgentModelFinishReason::Stop,
+                    )
+                } else {
+                    (
+                        AgentModelEvent::ToolCallDelta {
+                            index: Some(0),
+                            tool_call_id: Some("img-read-1".into()),
+                            tool_name: Some("read_attached_image".into()),
+                            input_text: None,
+                            input: Some(serde_json::json!({})),
+                            metadata: None,
+                        },
+                        AgentModelFinishReason::ToolCalls,
+                    )
+                };
+                stream::iter([
+                    event,
+                    AgentModelEvent::Finish {
+                        reason,
+                        request_id: None,
+                        error: None,
+                        error_class: None,
+                        error_retryable: None,
+                    },
+                ])
+                .boxed()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("shot.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 30, 30, 255]))
+            .save(&source)
+            .unwrap();
+        let store = ImageStore::new(dir.path().join("artifacts"));
+        let input = store.import(&source).unwrap();
+        let (_stop, updates) = launch_with_image(
+            AgentConfig {
+                model: Some(Arc::new(InspectImageModel)),
+                ..Default::default()
+            },
+            "What is in this screenshot?".into(),
+            RunTools::CodingChat,
+            Some(ImageJob { store, input }),
+        )
+        .unwrap();
+        let mut reply = String::new();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) => {}
+                Update::Text(s) => reply.push_str(&s),
+                Update::Done(_) => break,
+                other => panic!("Unexpected attached image update: {other:?}"),
+            }
+        }
+        assert!(reply.contains("red square"));
     }
 
     #[test]

@@ -35,6 +35,13 @@ impl Skill {
         matches!(self, Self::EditImage | Self::AiImageEdit)
     }
 
+    pub fn accepts_image_attachment(self) -> bool {
+        matches!(
+            self,
+            Self::General | Self::Coding | Self::PowerPoint | Self::EditImage | Self::AiImageEdit
+        )
+    }
+
     pub fn uses_image_provider(self) -> bool {
         matches!(self, Self::GenerateImage | Self::AiImageEdit)
     }

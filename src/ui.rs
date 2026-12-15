@@ -63,6 +63,53 @@ pub fn register_keybindings(cx: &mut App) {
     ]);
 }
 
+fn is_supported_image_path(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif"
+                )
+            })
+}
+
+fn extract_pasted_image_paths(text: &str) -> Vec<PathBuf> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut paths = Vec::with_capacity(lines.len());
+    for line in lines {
+        let candidate = if let Ok(url) = url::Url::parse(line) {
+            if url.scheme() != "file" {
+                return Vec::new();
+            }
+            match url.to_file_path() {
+                Ok(path) => path,
+                Err(()) => return Vec::new(),
+            }
+        } else {
+            let path = PathBuf::from(line);
+            if !path.is_absolute() {
+                return Vec::new();
+            }
+            path
+        };
+        if !is_supported_image_path(&candidate) {
+            return Vec::new();
+        }
+        paths.push(candidate);
+    }
+    paths
+}
+
 fn icon(name: &'static str, color: u32, width: f32) -> impl IntoElement {
     svg()
         .path(format!("icons/{name}.svg"))
@@ -663,45 +710,146 @@ impl Desktop {
         .detach();
     }
 
+    fn paste_clipboard_image(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.run.is_some() || self.settings.is_some() {
+            return false;
+        }
+        let skill = self.chats[self.active].skill;
+        if !skill.accepts_image_attachment() && skill != Skill::Motion {
+            return false;
+        }
+        if let Some(image) = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        }) {
+            if skill == Skill::Motion {
+                self.attach_motion_images(
+                    motion::MotionImageSource::Clipboard(image.bytes.clone()),
+                    window,
+                    cx,
+                );
+            } else {
+                self.attach_image(
+                    images::ImageSource::Clipboard(image.bytes.clone()),
+                    window,
+                    cx,
+                );
+            }
+            return true;
+        }
+        let paths: Vec<PathBuf> = item
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(external) => {
+                    let matched: Vec<PathBuf> = external
+                        .paths()
+                        .iter()
+                        .filter(|path| is_supported_image_path(path))
+                        .cloned()
+                        .collect();
+                    (!matched.is_empty()).then_some(matched)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::String(text) => {
+                        let matched = extract_pasted_image_paths(text.text());
+                        (!matched.is_empty()).then_some(matched)
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return false;
+        }
+        if skill == Skill::Motion {
+            self.attach_motion_images(motion::MotionImageSource::Files(paths), window, cx);
+        } else if paths.len() == 1 {
+            self.attach_image(
+                images::ImageSource::File(paths.into_iter().next().unwrap()),
+                window,
+                cx,
+            );
+        } else {
+            self.error = Some("Attach one image at a time.".into());
+            cx.notify();
+        }
+        true
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.input.read(cx).value().trim().to_owned();
-        if prompt.is_empty() || self.run.is_some() || self.settings.is_some() {
+        if self.run.is_some() || self.settings.is_some() {
             return;
         }
+        let raw_prompt = self.input.read(cx).value().trim().to_owned();
         let id = self.active;
         let chat = &mut self.chats[id];
+        let skill = chat.skill;
+        let can_send_image_only = skill.accepts_image_attachment()
+            && !skill.needs_attachment()
+            && chat.attachment.is_some();
+        if raw_prompt.is_empty() && !can_send_image_only {
+            return;
+        }
+        let prompt = if raw_prompt.is_empty() {
+            "Inspect the attached image.".to_owned()
+        } else {
+            raw_prompt
+        };
         if chat.project.as_ref().is_some_and(|path| !path.is_dir()) {
             self.error = Some("Project folder unavailable.".into());
             cx.notify();
             return;
         }
-        let skill = chat.skill;
         let remote_image = skill.uses_image_provider();
-        let attachment = if skill.needs_attachment() {
+        let attachment = if skill.accepts_image_attachment() {
             if self.importing == Some(id) {
                 return;
             }
-            let Some(input) = chat.attachment.clone() else {
-                self.error = Some("Attach an image before sending.".into());
-                cx.notify();
-                return;
-            };
-            Some(input)
+            if skill.needs_attachment() {
+                let Some(input) = chat.attachment.clone() else {
+                    self.error = Some("Attach an image before sending.".into());
+                    cx.notify();
+                    return;
+                };
+                Some(input)
+            } else {
+                chat.attachment.clone()
+            }
         } else {
             None
         };
-        let store = if matches!(skill, Skill::General | Skill::Coding | Skill::PowerPoint)
-            || skill.office()
-        {
-            None
-        } else {
+        let needs_image_store = attachment.is_some()
+            || matches!(
+                skill,
+                Skill::EditImage | Skill::GenerateImage | Skill::AiImageEdit | Skill::Motion
+            );
+        let store = if needs_image_store {
             let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
-                self.error = Some("Media skills need local workspace storage.".into());
+                self.error = Some("Image attachments need local workspace storage.".into());
                 cx.notify();
                 return;
             };
             Some(store)
+        } else {
+            None
         };
+        let attached_image = (!skill.needs_attachment())
+            .then(|| {
+                attachment
+                    .clone()
+                    .zip(store.clone())
+                    .map(|(input, store)| ImageJob { store, input })
+            })
+            .flatten();
         let (worker, history_len) = if skill == Skill::PowerPoint {
             let Some(store) = self.storage.as_ref().map(Storage::presentations) else {
                 self.error = Some("PowerPoint needs local workspace storage.".into());
@@ -724,11 +872,12 @@ impl Desktop {
                 preferred_theme: chat.deck_theme,
             };
             (
-                runtime::start(
+                runtime::start_with_image(
                     self.provider.clone(),
                     history,
                     prompt.clone(),
                     RunTools::Presentation(job),
+                    attached_image,
                 ),
                 len,
             )
@@ -753,7 +902,13 @@ impl Desktop {
                 None => RunTools::CodingChat,
             };
             (
-                runtime::start(self.provider.clone(), history, prompt.clone(), tools),
+                runtime::start_with_image(
+                    self.provider.clone(),
+                    history,
+                    prompt.clone(),
+                    tools,
+                    attached_image,
+                ),
                 len,
             )
         } else if skill == Skill::Motion {
@@ -836,13 +991,17 @@ impl Desktop {
             };
             (runtime::start_media(job, prompt.clone()), 0)
         } else {
-            let tools = match (store, attachment.clone()) {
-                (Some(store), Some(input)) => RunTools::Image(ImageJob { store, input }),
-                _ => chat
-                    .project
+            let tools = if skill == Skill::EditImage {
+                let store = store.expect("edit image skill has a store");
+                let input = attachment
+                    .clone()
+                    .expect("edit image skill has an attachment");
+                RunTools::Image(ImageJob { store, input })
+            } else {
+                chat.project
                     .clone()
                     .filter(|_| chat.file_tools)
-                    .map_or(RunTools::None, RunTools::Project),
+                    .map_or(RunTools::None, RunTools::Project)
             };
             let history: Vec<_> = chat
                 .turns
@@ -856,7 +1015,13 @@ impl Desktop {
                 .collect();
             let len = history.len();
             (
-                runtime::start(self.provider.clone(), history, prompt.clone(), tools),
+                runtime::start_with_image(
+                    self.provider.clone(),
+                    history,
+                    prompt.clone(),
+                    tools,
+                    attached_image,
+                ),
                 len,
             )
         };
@@ -877,6 +1042,9 @@ impl Desktop {
             approval: None,
             progress: None,
         });
+        if !skill.needs_attachment() {
+            chat.attachment = None;
+        }
         chat.turns.push(Turn {
             messages: vec![AgentMessage::user(prompt)],
             status: TurnStatus::Running,
@@ -1306,12 +1474,13 @@ impl Desktop {
             Err(err) => (false, (*err).to_owned()),
         };
         let local_deps = crate::diagnostics::collect_local_dependencies();
-        let shortcuts: [(&str, &str); 7] = [
+        let shortcuts: [(&str, &str); 8] = [
             ("Ctrl + N", "New standalone chat"),
             ("Ctrl + K", "Search conversations"),
             ("Ctrl + B", "Toggle sidebar"),
             ("Ctrl + ,", "Open or close Provider settings"),
             ("Ctrl + /", "Toggle skill picker"),
+            ("Ctrl + V", "Paste image from clipboard"),
             ("Ctrl + Enter", "Send message (any skill)"),
             ("Esc", "Close active menu, drawer, or settings"),
         ];
@@ -1690,10 +1859,11 @@ impl Desktop {
                                 ),
                         )
                         .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.chats[view.active].skill = skill;
                             view.skill_menu_open = false;
                             view.error = None;
+                            view.input.update(cx, |state, cx| state.focus(window, cx));
                             view.save(cx);
                         })),
                 );
@@ -1757,7 +1927,7 @@ impl Desktop {
                 .child(icon("paperclip", MUTED, 14.))
                 .child(label)
         };
-        if chat.skill.needs_attachment() {
+        if chat.skill.accepts_image_attachment() {
             let label = if importing {
                 "Importing…".into()
             } else if chat.attachment.is_some() {
@@ -1832,7 +2002,12 @@ impl Desktop {
             .as_ref()
             .filter(|run| !other && run.stop.is_some())
             .and_then(|run| run.approval.as_ref());
-        let empty_input = !busy && !other && self.input.read(cx).value().trim().is_empty();
+        let empty_input = !busy
+            && !other
+            && self.input.read(cx).value().trim().is_empty()
+            && !(chat.skill.accepts_image_attachment()
+                && !chat.skill.needs_attachment()
+                && chat.attachment.is_some());
         let (action, action_icon, action_bg, action_hover) = if other {
             if self.run.as_ref().is_some_and(|run| run.approval.is_some()) {
                 ("Review request", "shield-alert", ACCENT, 0x5146b8)
@@ -1915,7 +2090,8 @@ impl Desktop {
                     .p_3()
                     .rounded_xl()
                     .when(
-                        (chat.skill.needs_attachment() || chat.skill == Skill::Motion) && !busy,
+                        (chat.skill.accepts_image_attachment() || chat.skill == Skill::Motion)
+                            && !busy,
                         |composer| {
                             composer.on_drop(cx.listener(
                                 |view, paths: &ExternalPaths, window, cx| {
@@ -1952,43 +2128,13 @@ impl Desktop {
                             .appearance(false)
                             .aria_label("Message")
                             .on_paste(move |item, window, cx| {
-                                let Some(image) =
-                                    item.entries().iter().find_map(|entry| match entry {
-                                        ClipboardEntry::Image(image) => Some(image),
-                                        _ => None,
-                                    })
-                                else {
-                                    return false;
-                                };
                                 view.update(cx, |view, cx| {
-                                    let skill = view.chats[view.active].skill;
-                                    if view.run.is_some() {
-                                        return false;
-                                    }
-                                    if skill == Skill::Motion {
-                                        view.attach_motion_images(
-                                            motion::MotionImageSource::Clipboard(
-                                                image.bytes.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                        return true;
-                                    }
-                                    if !skill.needs_attachment() {
-                                        return false;
-                                    }
-                                    view.attach_image(
-                                        images::ImageSource::Clipboard(image.bytes.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                    true
+                                    view.paste_clipboard_image(item, window, cx)
                                 })
                                 .unwrap_or(false)
                             }),
                     )
-                    .when(chat.skill.needs_attachment() && !busy, |composer| {
+                    .when(chat.skill.accepts_image_attachment() && !busy, |composer| {
                         composer.when_some(self.attachment_controls(chat, cx), |c, panel| {
                             c.child(panel)
                         })
@@ -2276,6 +2422,8 @@ impl Desktop {
                     "Send preview shares the text above and your prompt with the chat provider"
                 } else if chat.skill == Skill::AiImageEdit {
                     "Choose Upload & edit to send the selected image"
+                } else if chat.skill.accepts_image_attachment() || chat.skill == Skill::Motion {
+                    "Enter to send   ·   Shift + Enter for a new line   ·   Ctrl + V to paste image"
                 } else {
                     "Enter to send   ·   Shift + Enter for a new line"
                 },
@@ -2460,12 +2608,56 @@ impl Render for Desktop {
                     .text_sm()
                     .child(
                         div().flex().justify_end().child(
-                            div()
+                            column()
                                 .max_w(relative(0.85))
                                 .bg(rgb(0xf3f3f8))
                                 .rounded_xl()
                                 .px_4()
                                 .py_2()
+                                .gap_2()
+                                .when_some(turn.attachment.as_ref(), |bubble, attached| {
+                                    let thumb_path =
+                                        self.storage.as_ref().map(|s| s.artifacts().path(attached));
+                                    let w = attached.width.max(1) as f32;
+                                    let h = attached.height.max(1) as f32;
+                                    let scale = (240.0 / w).min(160.0 / h).min(1.0);
+                                    let thumb_w = (w * scale).max(48.0);
+                                    let thumb_h = (h * scale).max(48.0);
+                                    bubble.child(
+                                        column()
+                                            .gap_1()
+                                            .when_some(thumb_path, |col, path| {
+                                                col.child(
+                                                    div()
+                                                        .w(px(thumb_w))
+                                                        .h(px(thumb_h))
+                                                        .rounded_lg()
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(rgb(LINE))
+                                                        .bg(rgb(0xe8e8f0))
+                                                        .child(
+                                                            img(path)
+                                                                .size_full()
+                                                                .object_fit(ObjectFit::Contain),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                row()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child(icon("image", MUTED, 12.))
+                                                    .child(format!(
+                                                        "{} · {} × {}",
+                                                        attached.name,
+                                                        attached.width,
+                                                        attached.height
+                                                    )),
+                                            ),
+                                    )
+                                })
                                 .child(turn.prompt()),
                         ),
                     )
@@ -2712,6 +2904,30 @@ mod tests {
         assert_eq!(chat.turns[0].prompt(), "First message");
         assert!(matches!(chat.turns[0].status, TurnStatus::Running));
         assert!(chat.turns[0].streaming.is_empty());
+    }
+
+    #[test]
+    fn extract_pasted_image_paths_accepts_existing_images_and_rejects_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("screen.png");
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&png, b"fake").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        let uri = url::Url::from_file_path(&png).unwrap();
+        assert_eq!(
+            super::extract_pasted_image_paths(uri.as_str()),
+            vec![png.clone()]
+        );
+        assert_eq!(
+            super::extract_pasted_image_paths(&png.to_string_lossy()),
+            vec![png.clone()]
+        );
+        assert!(super::extract_pasted_image_paths(&txt.to_string_lossy()).is_empty());
+        assert!(super::extract_pasted_image_paths("just some normal text").is_empty());
+        assert!(super::extract_pasted_image_paths("https://example.com/pic.png").is_empty());
+        let mixed = format!("{}\nnot a file", uri);
+        assert!(super::extract_pasted_image_paths(&mixed).is_empty());
     }
 
     #[test]
