@@ -55,6 +55,27 @@ impl Store {
         }
     }
 
+    pub fn delete(&self, clip: &MotionClip) -> std::io::Result<()> {
+        let mut first_error: Option<std::io::Error> = None;
+        let paths = [
+            self.video_path(clip),
+            self.poster_path(clip),
+            self.preview_path(clip),
+        ];
+        for path in paths {
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn export(
         &self,
         clip: &MotionClip,

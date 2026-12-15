@@ -465,6 +465,47 @@ impl Chat {
     }
 }
 
+fn remove_chat_with_cleanup(
+    chats: &mut Vec<Chat>,
+    active: &mut usize,
+    index: usize,
+    motion_store: Option<&crate::motion::Store>,
+) -> Option<(Chat, bool)> {
+    if index >= chats.len() {
+        return None;
+    }
+    let removed = chats.remove(index);
+    let active_changed = if chats.is_empty() {
+        chats.push(Chat::default());
+        *active = 0;
+        true
+    } else if index == *active {
+        *active = index.min(chats.len() - 1);
+        true
+    } else {
+        if index < *active {
+            *active -= 1;
+        }
+        false
+    };
+
+    if let Some(store) = motion_store {
+        for clip in removed.turns.iter().flat_map(|turn| turn.motions.iter()) {
+            let still_referenced = chats.iter().any(|chat| {
+                chat.turns
+                    .iter()
+                    .flat_map(|turn| turn.motions.iter())
+                    .any(|other| other.id == clip.id)
+            });
+            if !still_referenced {
+                let _ = store.delete(clip);
+            }
+        }
+    }
+
+    Some((removed, active_changed))
+}
+
 struct Run {
     chat: usize,
     stop: Option<oneshot::Sender<()>>,
@@ -523,6 +564,7 @@ pub struct Desktop {
     sidebar_visible: bool,
     compact_drawer_open: bool,
     narrow_window: bool,
+    pending_delete_chat: Option<usize>,
     storage: Option<Storage>,
     storage_error: Option<String>,
     draft_save: Option<Task<()>>,
@@ -650,6 +692,7 @@ impl Desktop {
             sidebar_visible: true,
             compact_drawer_open: false,
             narrow_window: false,
+            pending_delete_chat: None,
             storage,
             storage_error,
             draft_save: None,
@@ -703,7 +746,10 @@ impl Desktop {
     }
 
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.skill_menu_open {
+        if self.pending_delete_chat.is_some() {
+            self.pending_delete_chat = None;
+            cx.notify();
+        } else if self.skill_menu_open {
             self.skill_menu_open = false;
             cx.notify();
         } else if self.coding_mode_menu_open {
@@ -772,6 +818,7 @@ impl Desktop {
         self.skill_menu_open = false;
         self.coding_mode_menu_open = false;
         self.compact_drawer_open = false;
+        self.pending_delete_chat = None;
         self.settings = None;
         self.error = None;
         let draft = self.chats[index].draft.clone();
@@ -789,6 +836,75 @@ impl Desktop {
             ..Default::default()
         });
         self.select(self.chats.len() - 1, window, cx);
+    }
+
+    fn request_delete_chat(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.run.is_some()
+            || self.importing.is_some()
+            || self.exporting
+            || index >= self.chats.len()
+        {
+            return;
+        }
+        self.pending_delete_chat = Some(index);
+        cx.notify();
+    }
+
+    fn cancel_delete_chat(&mut self, cx: &mut Context<Self>) {
+        if self.pending_delete_chat.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn confirm_delete_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.pending_delete_chat.take() else {
+            return;
+        };
+        self.delete_chat(index, window, cx);
+    }
+
+    fn delete_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete_chat = None;
+        if self.run.is_some()
+            || self.importing.is_some()
+            || self.exporting
+            || index >= self.chats.len()
+        {
+            return;
+        }
+        if index != self.active {
+            self.chats[self.active].draft = self.input.read(cx).value().to_string();
+        }
+        let motion_store = self.storage.as_ref().map(Storage::motion);
+        let Some((removed, active_changed)) =
+            remove_chat_with_cleanup(&mut self.chats, &mut self.active, index, motion_store.as_ref())
+        else {
+            return;
+        };
+        if let Some(playing) = self.playing_motion
+            && removed
+                .turns
+                .iter()
+                .flat_map(|turn| turn.motions.iter())
+                .any(|clip| clip.id == playing)
+        {
+            self.playing_motion = None;
+        }
+        if active_changed {
+            self.preview = None;
+            self.playing_motion = None;
+            self.expanded_activity.clear();
+            self.expanded_diff = None;
+            self.skill_menu_open = false;
+            self.coding_mode_menu_open = false;
+            self.error = None;
+            let draft = self.chats[self.active].draft.clone();
+            self.input.update(cx, |input, cx| {
+                input.set_value(draft, window, cx);
+            });
+        }
+        self.save(cx);
+        cx.notify();
     }
 
     fn pick_folder(
@@ -1332,24 +1448,54 @@ impl Desktop {
 
     fn chat_row(&self, id: usize, cx: &Context<Self>) -> impl IntoElement {
         let active = self.active == id;
+        let running = self.run.as_ref().is_some_and(|r| r.chat == id);
+        let is_sole_empty_chat = self.chats.len() == 1
+            && self.chats[0].turns.is_empty()
+            && self.chats[0].project.is_none()
+            && self.chats[0].draft.is_empty();
+        let can_delete =
+            self.run.is_none() && self.importing.is_none() && !self.exporting && !is_sole_empty_chat;
         row()
-            .id(("chat", id))
-            .cursor_pointer()
-            .px_3()
-            .py_2()
+            .gap_1()
+            .px_2()
+            .py_1()
             .rounded_md()
             .when(active, |el| el.bg(rgb(PALE)).text_color(rgb(ACCENT)))
             .when(!active, |el| el.hover(|el| el.bg(rgb(0xeeeef3))))
-            .child(icon(
-                "message-circle",
-                if active { ACCENT } else { MUTED },
-                15.,
-            ))
-            .child(div().flex_1().truncate().child(self.chats[id].title()))
-            .when(self.run.as_ref().is_some_and(|r| r.chat == id), |el| {
+            .child(
+                row()
+                    .id(("chat", id))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .px_1()
+                    .py_1()
+                    .child(icon(
+                        "message-circle",
+                        if active { ACCENT } else { MUTED },
+                        15.,
+                    ))
+                    .child(div().flex_1().truncate().child(self.chats[id].title()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
+            )
+            .when(running, |el| {
                 el.child(Spinner::new().xsmall().color(rgb(ACCENT).into()))
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+            .when(can_delete, |el| {
+                el.child(
+                    div()
+                        .id(("delete-chat", id))
+                        .cursor_pointer()
+                        .flex_none()
+                        .p_1()
+                        .rounded_sm()
+                        .hover(|h| h.bg(rgb(0xfde8ea)))
+                        .child(icon("trash", MUTED, 14.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_delete_chat(id, cx)
+                        })),
+                )
+            })
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -2585,13 +2731,106 @@ impl Desktop {
             }
         }))
         .on_action(cx.listener(|this, _: &SubmitMessage, window, cx| {
-            if this.settings.is_none() && this.run.is_none() {
+            if this.settings.is_none() && this.run.is_none() && this.pending_delete_chat.is_none() {
                 this.send(window, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
             this.dismiss_overlays(window, cx);
         }))
+    }
+    fn delete_chat_dialog(&self, index: usize, cx: &Context<Self>) -> impl IntoElement {
+        let chat = &self.chats[index];
+        let title = chat.title();
+        let motion_count = chat
+            .turns
+            .iter()
+            .map(|turn| turn.motions.len())
+            .sum::<usize>();
+        let detail = if motion_count > 0 {
+            format!(
+                "Chat “{title}” beserta {motion_count} file video/preview Motion di dalamnya akan dihapus permanen."
+            )
+        } else {
+            format!("Chat “{title}” akan dihapus permanen dari workspace.")
+        };
+
+        div()
+            .id("delete-chat-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(rgba(0x16182266))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.cancel_delete_chat(cx)),
+            )
+            .child(
+                column()
+                    .w(px(380.))
+                    .max_w_full()
+                    .gap_3()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(white())
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .bg(rgb(0xfde8ea))
+                                    .child(icon("trash", 0xc81e1e, 16.)),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK))
+                                    .child("Hapus chat?"),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(rgb(MUTED)).child(detail))
+                    .child(
+                        row()
+                            .mt_1()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("cancel-delete-chat")
+                                    .ghost()
+                                    .label("Batal")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_delete_chat(cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-delete-chat")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(0xdc2626))
+                                    .hover(|h| h.bg(rgb(0xb91c1c)))
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(white())
+                                    .child("Hapus")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_delete_chat(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -2600,6 +2839,9 @@ impl Render for Desktop {
         self.narrow_window = window.viewport_size().width < px(760.);
         let docked_sidebar = !self.narrow_window && self.sidebar_visible;
         let overlay_sidebar = self.narrow_window && self.compact_drawer_open;
+        let pending_delete = self
+            .pending_delete_chat
+            .filter(|&idx| idx < self.chats.len());
 
         if let Some(form) = &self.settings {
             let root = div()
@@ -2628,6 +2870,9 @@ impl Render for Desktop {
                                 }),
                             )),
                     )
+                })
+                .when_some(pending_delete, |el, idx| {
+                    el.child(self.delete_chat_dialog(idx, cx))
                 });
             return self.bind_root_actions(root, cx);
         }
@@ -2930,6 +3175,9 @@ impl Render for Desktop {
                             }),
                         )),
                 )
+            })
+            .when_some(pending_delete, |el, idx| {
+                el.child(self.delete_chat_dialog(idx, cx))
             });
         self.bind_root_actions(root, cx)
     }
@@ -3270,6 +3518,86 @@ mod tests {
         assert_eq!(restored.chats[0].skill, crate::skills::Skill::Coding);
         assert!(restored.chats[0].coding_checkpoints);
         assert_eq!(restored.chats[0].turns[0].coding_events, events);
+    }
+
+    #[test]
+    fn delete_chat_removes_motion_video_poster_and_preview_files() {
+        use crate::motion::{MotionClip, VideoFormat};
+
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
+        let motion_store = storage.motion();
+        std::fs::create_dir_all(&motion_store.0).unwrap();
+
+        let make_clip = |name: &str, format: VideoFormat| -> MotionClip {
+            let clip = MotionClip {
+                id: uuid::Uuid::new_v4(),
+                name: name.into(),
+                width: 640,
+                height: 360,
+                fps: 24,
+                duration_ms: 2000,
+                format,
+                scenes: vec![],
+                overlays: vec![],
+            };
+            std::fs::write(motion_store.video_path(&clip), b"video").unwrap();
+            std::fs::write(motion_store.poster_path(&clip), b"poster").unwrap();
+            std::fs::write(motion_store.preview_path(&clip), b"preview").unwrap();
+            clip
+        };
+
+        let clip_a = make_clip("first.mp4", VideoFormat::Mp4);
+        let clip_b = make_clip("second.gif", VideoFormat::Gif);
+
+        let make_chat = |prompt: &str, clip: MotionClip| Chat {
+            skill: crate::skills::Skill::Motion,
+            turns: vec![Turn {
+                messages: vec![loccle::AgentMessage::user(prompt)],
+                status: TurnStatus::Complete,
+                attachment: None,
+                images: Vec::new(),
+                motions: vec![clip],
+                remote_image: false,
+                office_skill: None,
+                documents: vec![],
+                decks: vec![],
+                coding_events: vec![],
+                streaming: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let mut chats = vec![
+            make_chat("First motion", clip_a.clone()),
+            make_chat("Second motion", clip_b.clone()),
+        ];
+        let mut active = 1usize;
+
+        // Deleting chat 0 shifts active from 1 -> 0 and deletes clip_a files while preserving clip_b.
+        let (_, changed) =
+            super::remove_chat_with_cleanup(&mut chats, &mut active, 0, Some(&motion_store))
+                .unwrap();
+        assert!(!changed);
+        assert_eq!(active, 0);
+        assert_eq!(chats.len(), 1);
+        assert!(!motion_store.video_path(&clip_a).exists());
+        assert!(!motion_store.poster_path(&clip_a).exists());
+        assert!(!motion_store.preview_path(&clip_a).exists());
+        assert!(motion_store.video_path(&clip_b).exists());
+        assert!(motion_store.poster_path(&clip_b).exists());
+
+        // Deleting the last remaining chat resets to a fresh empty chat and deletes clip_b files.
+        let (_, changed) =
+            super::remove_chat_with_cleanup(&mut chats, &mut active, 0, Some(&motion_store))
+                .unwrap();
+        assert!(changed);
+        assert_eq!(active, 0);
+        assert_eq!(chats.len(), 1);
+        assert!(chats[0].turns.is_empty());
+        assert!(!motion_store.video_path(&clip_b).exists());
+        assert!(!motion_store.poster_path(&clip_b).exists());
+        assert!(!motion_store.preview_path(&clip_b).exists());
     }
 
     #[test]
