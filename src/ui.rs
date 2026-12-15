@@ -1024,11 +1024,44 @@ impl Desktop {
                 },
             ))
             .child(
-                Button::new("settings")
-                    .label("Provider settings")
-                    .ghost()
-                    .disabled(self.run.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                div()
+                    .mt_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        row()
+                            .id("settings")
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .when(self.settings.is_some(), |el| {
+                                el.bg(rgb(PALE))
+                                    .text_color(rgb(ACCENT))
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(self.settings.is_none() && self.run.is_none(), |el| {
+                                el.cursor_pointer().hover(|h| h.bg(rgb(0xeeeef3)))
+                            })
+                            .when(self.run.is_some(), |el| el.text_color(rgb(MUTED)))
+                            .child(icon(
+                                "sliders-horizontal",
+                                if self.settings.is_some() {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                },
+                                15.,
+                            ))
+                            .child(div().flex_1().child("Provider settings"))
+                            .when(self.run.is_none(), |el| {
+                                el.on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx)
+                                    }),
+                                )
+                            }),
+                    ),
             )
             .when_some(self.storage_error.clone(), |sidebar, error| {
                 sidebar.child(div().p_2().text_xs().text_color(rgb(0xac3640)).child(error))
@@ -1036,30 +1069,338 @@ impl Desktop {
     }
 
     fn settings_panel(&self, form: &ProviderForm, cx: &Context<Self>) -> impl IntoElement {
-        fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+        fn field(
+            label: &'static str,
+            hint: Option<&'static str>,
+            input: &Entity<InputState>,
+        ) -> impl IntoElement {
             column()
                 .gap_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK))
+                        .child(label),
+                )
                 .child(Input::new(input).aria_label(label))
+                .when_some(hint, |col, text| {
+                    col.child(div().text_xs().text_color(rgb(MUTED)).child(text))
+                })
         }
-        column().id("provider-settings").flex_1().min_w_0().overflow_y_scroll().p_8()
-            .child(column().w_full().max_w(px(540.)).gap_4()
-                .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Provider settings"))
-                .child(field("Provider ID", &form.id))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(loccle::llms::SUPPORTED_PROVIDERS.join(" · ")))
-                .child(field("API base URL", &form.base_url))
-                .child(field("Model ID", &form.model))
-                .child(field("API key for this launch", &form.key))
-                .child(div().text_xs().text_color(rgb(MUTED))
-                    .child("Leave the key blank to use an existing key for this provider and URL. Set it in the environment or .env to keep it across launches."))
-                .when_some(form.error, |panel, error| panel.child(div().text_color(rgb(0xac3640)).child(error)))
-                .child(row()
-                    .child(Button::new("save-provider").primary().label("Save")
-                        .on_click(cx.listener(|view, _, window, cx| view.save_provider(window, cx))))
-                    .child(Button::new("cancel-settings").label("Cancel")
-                        .on_click(cx.listener(|view, _, window, cx| view.close_settings(window, cx))))
-                    .child(Button::new("use-environment").ghost().label("Use environment")
-                        .on_click(cx.listener(|view, _, window, cx| view.use_environment(window, cx))))))
+
+        let current_provider_id = form.id.read(cx).value().trim().to_owned();
+        let source_badge = if self.profile.is_some() {
+            "Saved profile"
+        } else if self.provider.profile().is_some() {
+            "Environment"
+        } else {
+            "Demo mode"
+        };
+
+        let status_row = |title: &'static str, ok: bool, detail: String| {
+            row()
+                .py_1()
+                .items_start()
+                .gap_2()
+                .child(icon(
+                    if ok { "circle-check" } else { "circle-alert" },
+                    if ok { 0x16803c } else { MUTED },
+                    15.,
+                ))
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK))
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
+                )
+        };
+
+        let (img_ok, img_detail) = match &self.image_provider {
+            Ok(p) => (true, format!("{} · {}", p.model(), p.destination())),
+            Err(err) => (false, (*err).to_owned()),
+        };
+        let (ffmpeg_ok, ffmpeg_detail) = match crate::motion::ffmpeg_status() {
+            Ok(enc) => (true, format!("Ready · {enc} encoder available")),
+            Err(err) => (false, err.to_owned()),
+        };
+
+        let form_id_entity = form.id.clone();
+
+        column()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(rgb(0xfafafd))
+            .child(
+                row()
+                    .w_full()
+                    .h_16()
+                    .px_6()
+                    .bg(white())
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .flex_none()
+                    .child(
+                        row()
+                            .gap_3()
+                            .child(
+                                row()
+                                    .id("back-from-settings")
+                                    .cursor_pointer()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(0xfafafd))
+                                    .hover(|h| h.bg(rgb(0xf0f0f5)))
+                                    .text_xs()
+                                    .text_color(rgb(INK))
+                                    .child(icon("arrow-left", MUTED, 14.))
+                                    .child("Back")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.close_settings(window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Provider settings"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .bg(rgb(PALE))
+                            .rounded_full()
+                            .px_3()
+                            .py_1()
+                            .child(source_badge),
+                    ),
+            )
+            .child(
+                column()
+                    .id("provider-settings")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .items_center()
+                    .py_8()
+                    .px_6()
+                    .gap_5()
+                    .child(
+                        column()
+                            .w_full()
+                            .max_w(px(600.))
+                            .bg(white())
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .shadow_xs()
+                            .p_5()
+                            .gap_4()
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .p_2()
+                                            .rounded_lg()
+                                            .bg(rgb(PALE))
+                                            .child(icon("cpu", ACCENT, 18.)),
+                                    )
+                                    .child(
+                                        column()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Chat model provider"),
+                                            )
+                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                                "Used for chat, local image edits, Motion, Office, and Coding.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                column()
+                                    .gap_2()
+                                    .child(field("Provider ID", None, &form.id))
+                                    .child(row().flex_wrap().gap_1().children(
+                                        loccle::llms::SUPPORTED_PROVIDERS.iter().map(|&pid| {
+                                            let selected = current_provider_id == pid;
+                                            let id_input = form_id_entity.clone();
+                                            div()
+                                                .id(SharedString::from(format!("pid-{pid}")))
+                                                .cursor_pointer()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .border_1()
+                                                .text_xs()
+                                                .when(selected, |el| {
+                                                    el.bg(rgb(PALE))
+                                                        .border_color(rgb(ACCENT))
+                                                        .text_color(rgb(ACCENT))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .when(!selected, |el| {
+                                                    el.bg(rgb(0xfafafd))
+                                                        .border_color(rgb(LINE))
+                                                        .text_color(rgb(MUTED))
+                                                        .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                })
+                                                .child(pid)
+                                                .on_click(cx.listener(
+                                                    move |_, _, window, cx| {
+                                                        id_input.update(cx, |state, cx| {
+                                                            state.set_value(pid, window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                        }),
+                                    )),
+                            )
+                            .child(field(
+                                "API base URL",
+                                Some("Base endpoint URL without /chat/completions. Prefer HTTPS."),
+                                &form.base_url,
+                            ))
+                            .child(field("Model ID", None, &form.model))
+                            .child(field(
+                                "API key for this launch",
+                                Some("Leave blank to keep an existing key for this provider and URL. Set PROVIDER_API_KEY in .env to keep it across launches."),
+                                &form.key,
+                            ))
+                            .when_some(form.error, |panel, error| {
+                                panel.child(
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(rgb(0xffeeee))
+                                        .text_xs()
+                                        .text_color(rgb(0x991b1b))
+                                        .child(error),
+                                )
+                            })
+                            .child(
+                                row()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(rgb(0xf0f0f5))
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        row()
+                                            .gap_2()
+                                            .child(
+                                                row()
+                                                    .id("save-provider")
+                                                    .cursor_pointer()
+                                                    .gap_1()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(rgb(ACCENT))
+                                                    .bg(rgb(ACCENT))
+                                                    .hover(|h| {
+                                                        h.bg(rgb(0x5146b8))
+                                                            .border_color(rgb(0x5146b8))
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(white())
+                                                    .child(icon("check", 0xffffff, 14.))
+                                                    .child("Save profile")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.save_provider(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("cancel-settings")
+                                                    .cursor_pointer()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(rgb(LINE))
+                                                    .bg(rgb(0xfafafd))
+                                                    .hover(|h| h.bg(rgb(0xf0f0f5)))
+                                                    .text_xs()
+                                                    .text_color(rgb(INK))
+                                                    .child("Cancel")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.close_settings(window, cx)
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .id("use-environment")
+                                            .cursor_pointer()
+                                            .gap_1()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .hover(|h| h.bg(rgb(0xf0f0f5)))
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(icon("rotate-ccw", MUTED, 13.))
+                                            .child("Use environment")
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.use_environment(window, cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        column()
+                            .w_full()
+                            .max_w(px(600.))
+                            .bg(white())
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .p_5()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .mb_1()
+                                    .child("Services & local capabilities"),
+                            )
+                            .child(status_row("Image provider", img_ok, img_detail))
+                            .child(status_row("Motion (FFmpeg)", ffmpeg_ok, ffmpeg_detail))
+                            .child(status_row(
+                                "Office (Excel & Word)",
+                                true,
+                                "Native Rust OOXML worker · no Python or LibreOffice required"
+                                    .into(),
+                            )),
+                    ),
+            )
     }
 
     fn respond_to_approval(&mut self, allowed: bool, cx: &mut Context<Self>) {
@@ -1658,12 +1999,16 @@ impl Render for Desktop {
                             ),
                         )
                         .child(
-                            row()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(icon("aperture", ACCENT, 20.))
-                                .child("Loccle"),
+                            column()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(icon("aperture", ACCENT, 20.))
+                                        .child("Loccle"),
+                                )
+                                .child(turn.answer()),
                         )
-                        .child(turn.answer())
                         .when(
                             turn.office_skill == Some(Skill::Excel)
                                 && matches!(turn.status, TurnStatus::Complete)
@@ -1715,14 +2060,24 @@ impl Render for Desktop {
                             .border_color(rgb(LINE))
                             .flex_none()
                             .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(chat.project.is_some(), |r| {
+                                        r.child(icon("folder-open", ACCENT, 16.))
+                                    })
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(title),
+                                    ),
                             )
                             .child(
-                                div()
+                                row()
+                                    .id("header-model")
                                     .flex_none()
+                                    .gap_1()
                                     .text_xs()
                                     .text_color(rgb(ACCENT))
                                     .bg(rgb(PALE))
@@ -1730,8 +2085,15 @@ impl Render for Desktop {
                                     .px_3()
                                     .py_1()
                                     .max_w(px(280.))
-                                    .truncate()
-                                    .child(model_label.to_owned()),
+                                    .when(self.run.is_none(), |el| {
+                                        el.cursor_pointer().hover(|h| h.bg(rgb(0xe0dcfb))).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.open_settings(window, cx)
+                                            }),
+                                        )
+                                    })
+                                    .child(icon("cpu", ACCENT, 13.))
+                                    .child(div().truncate().child(model_label.to_owned())),
                             ),
                     )
                     .when_some(

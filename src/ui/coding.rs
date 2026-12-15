@@ -125,9 +125,18 @@ impl Desktop {
         let mut panel = column().gap_1();
         match &chat.project {
             None => {
-                panel = panel.child(div().text_xs().text_color(rgb(MUTED)).child(
-                    "Chat mode discusses code without file or shell access. Add a Project folder to edit files and run checks.",
-                ));
+                panel = panel.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0xf6f6fa))
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(
+                            "Chat mode discusses code without file or shell access. Add a Project folder to edit files and run checks.",
+                        ),
+                );
             }
             Some(root) => {
                 let has_git = crate::coding::is_git_repo(root);
