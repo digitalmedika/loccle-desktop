@@ -39,72 +39,7 @@ pub(crate) fn detect_git(bin: &str) -> Result<String, &'static str> {
     })
 }
 
-pub(crate) fn detect_ffprobe(bin: &str) -> Result<String, &'static str> {
-    let output = Command::new(bin)
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| {
-            "ffprobe was not found on PATH. Install the ffmpeg package for full Motion clip verification."
-        })?;
-    if !output.status.success() {
-        return Err("ffprobe did not respond cleanly.");
-    }
-    let first_line = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or("ffprobe available")
-        .trim()
-        .to_owned();
-    Ok(first_line)
-}
-
-pub fn ffprobe_status() -> Result<String, &'static str> {
-    static DETECTED: OnceLock<Result<String, &'static str>> = OnceLock::new();
-    DETECTED.get_or_init(|| detect_ffprobe("ffprobe")).clone()
-}
-
 pub fn collect_local_dependencies() -> Vec<DependencyStatus> {
-    let ffmpeg = match crate::motion::ffmpeg_status() {
-        Ok(encoder) => DependencyStatus {
-            name: "FFmpeg",
-            scope: "Motion (MP4 & GIF)",
-            available: true,
-            detail: format!("Ready · {encoder} encoder available"),
-            guidance: None,
-        },
-        Err(err) => DependencyStatus {
-            name: "FFmpeg",
-            scope: "Motion (MP4 & GIF)",
-            available: false,
-            detail: err.to_owned(),
-            guidance: Some(
-                "Install ffmpeg (e.g. `sudo dnf install ffmpeg` or `sudo apt install ffmpeg`) and ensure it is on PATH. Other skills remain available.",
-            ),
-        },
-    };
-
-    let ffprobe = match ffprobe_status() {
-        Ok(version) => DependencyStatus {
-            name: "ffprobe",
-            scope: "Motion clip verification",
-            available: true,
-            detail: version,
-            guidance: None,
-        },
-        Err(err) => DependencyStatus {
-            name: "ffprobe",
-            scope: "Motion clip verification",
-            available: false,
-            detail: err.to_owned(),
-            guidance: Some(
-                "ffprobe usually ships with ffmpeg. Motion falls back to container header validation without it.",
-            ),
-        },
-    };
-
     let git = match git_status() {
         Ok(version) => DependencyStatus {
             name: "Git",
@@ -120,6 +55,14 @@ pub fn collect_local_dependencies() -> Vec<DependencyStatus> {
             detail: "Not installed".into(),
             guidance: Some(err),
         },
+    };
+
+    let motion = DependencyStatus {
+        name: "Motion (MP4 & GIF)",
+        scope: "Built-in native Rust",
+        available: true,
+        detail: "Ready · native H.264/MP4 (OpenH264) and GIF encoder (no FFmpeg required)".into(),
+        guidance: None,
     };
 
     let office = DependencyStatus {
@@ -140,7 +83,7 @@ pub fn collect_local_dependencies() -> Vec<DependencyStatus> {
         guidance: None,
     };
 
-    vec![images, office, ffmpeg, ffprobe, git]
+    vec![images, office, motion, git]
 }
 
 pub fn format_cli_report() -> String {
@@ -195,9 +138,6 @@ mod tests {
         let git_err = detect_git("nonexistent-git-binary-loccle-test").unwrap_err();
         assert!(git_err.contains("Install git"));
         assert!(git_err.contains("Other skills remain available"));
-
-        let probe_err = detect_ffprobe("nonexistent-ffprobe-binary-loccle-test").unwrap_err();
-        assert!(probe_err.contains("ffprobe"));
     }
 
     #[test]
@@ -206,7 +146,7 @@ mod tests {
         assert!(report.contains(env!("CARGO_PKG_VERSION")));
         assert!(report.contains("Local image editing"));
         assert!(report.contains("Office (Excel, Word & PowerPoint)"));
-        assert!(report.contains("FFmpeg"));
+        assert!(report.contains("Motion (MP4 & GIF)"));
         assert!(report.contains("Git"));
     }
 }

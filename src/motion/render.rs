@@ -3,8 +3,6 @@ use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -13,6 +11,15 @@ use cosmic_text::{
 };
 use image::{
     AnimationDecoder, DynamicImage, ImageFormat, Rgba, RgbaImage, codecs::gif::GifDecoder, imageops,
+};
+use muxide::api::{Muxer, MuxerBuilder, MuxerStats, VideoCodec};
+use openh264::{
+    OpenH264API, Timestamp,
+    encoder::{
+        BitRate, Complexity, Encoder as H264Encoder, EncoderConfig, FrameRate, FrameType,
+        IntraFramePeriod, RateControlMode, UsageType, VuiConfig,
+    },
+    formats::{RgbaSliceU8, YUVBuffer},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -23,9 +30,10 @@ use super::{
 use crate::artifacts::{ImageFile, ImageStore};
 
 const RENDER_TIMEOUT: Duration = Duration::from_secs(120);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const PREVIEW_MAX_WIDTH: u32 = 480;
 const PREVIEW_MAX_FPS: u32 = 12;
+const GIF_QUANT_SPEED: i32 = 10;
+const PREVIEW_GIF_QUANT_SPEED: i32 = 15;
 
 struct PreparedScene {
     start_ms: u32,
@@ -57,11 +65,264 @@ pub(super) struct RenderContext<'a> {
     pub image_store: &'a ImageStore,
     pub images: &'a [ImageFile],
     pub spec: ValidatedSpec,
-    pub ffmpeg_bin: &'a str,
-    pub ffprobe_bin: &'a str,
-    pub mp4_encoder: &'a str,
     pub cancel: &'a CancellationToken,
     pub on_progress: &'a (dyn Fn(&'static str) + Send + Sync),
+}
+
+enum ClipEncoder {
+    Mp4 {
+        video: Box<NativeMp4Encoder>,
+        preview: PreviewGifSampler,
+    },
+    Gif(NativeGifEncoder),
+}
+
+struct NativeMp4Encoder {
+    encoder: H264Encoder,
+    muxer: Muxer<BufWriter<File>>,
+    yuv: YUVBuffer,
+    nal_buf: Vec<u8>,
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+impl NativeMp4Encoder {
+    fn new(path: &Path, width: u32, height: u32, fps: u32) -> Result<Self, BoxError> {
+        let api = OpenH264API::from_source();
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::CameraVideoRealTime)
+            .rate_control_mode(RateControlMode::Bufferbased)
+            .bitrate(BitRate::from_bps(target_bitrate_bps(width, height, fps)))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .skip_frames(false)
+            .complexity(Complexity::Medium)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1)))
+            .vui(VuiConfig::bt601())
+            .debug(false);
+        let encoder = H264Encoder::with_api_config(api, config)
+            .map_err(|err| format!("Could not initialize native H.264 encoder: {err}"))?;
+
+        let file = File::create(path)?;
+        let writer = BufWriter::new(file);
+        let muxer = MuxerBuilder::new(writer)
+            .video(VideoCodec::H264, width, height, f64::from(fps))
+            .with_fast_start(true)
+            .build()
+            .map_err(|err| format!("Could not initialize MP4 muxer: {err}"))?;
+
+        Ok(Self {
+            encoder,
+            muxer,
+            yuv: YUVBuffer::new(width as usize, height as usize),
+            nal_buf: Vec::with_capacity(64 * 1024),
+            width,
+            height,
+            fps,
+        })
+    }
+
+    fn encode_frame(&mut self, frame_idx: u32, rgba: &[u8]) -> Result<(), BoxError> {
+        self.yuv.read_rgba8(RgbaSliceU8::new(
+            rgba,
+            (self.width as usize, self.height as usize),
+        ));
+        if frame_idx == 0 {
+            self.encoder.force_intra_frame();
+        }
+        let ts_ms = (u64::from(frame_idx) * 1000) / u64::from(self.fps);
+        let bitstream = self
+            .encoder
+            .encode_at(&self.yuv, Timestamp::from_millis(ts_ms))
+            .map_err(|err| format!("H.264 encode failed on frame {frame_idx}: {err}"))?;
+        let mut frame_type = bitstream.frame_type();
+        self.nal_buf.clear();
+        bitstream.write_vec(&mut self.nal_buf);
+
+        if self.nal_buf.is_empty() {
+            self.encoder.force_intra_frame();
+            let retry = self
+                .encoder
+                .encode_at(&self.yuv, Timestamp::from_millis(ts_ms))
+                .map_err(|err| format!("H.264 retry encode failed on frame {frame_idx}: {err}"))?;
+            frame_type = retry.frame_type();
+            retry.write_vec(&mut self.nal_buf);
+            if self.nal_buf.is_empty() {
+                return Err(
+                    format!("H.264 encoder produced an empty frame at {frame_idx}.").into(),
+                );
+            }
+        }
+
+        let is_keyframe = frame_idx == 0 || matches!(frame_type, FrameType::IDR | FrameType::I);
+        let pts_secs = f64::from(frame_idx) / f64::from(self.fps);
+        self.muxer
+            .write_video(pts_secs, &self.nal_buf, is_keyframe)
+            .map_err(|err| format!("MP4 muxer failed on frame {frame_idx}: {err}"))?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<MuxerStats, BoxError> {
+        let stats = self
+            .muxer
+            .finish_in_place_with_stats()
+            .map_err(|err| format!("Could not finalize MP4 container: {err}"))?;
+        let mut writer = self.muxer.into_writer();
+        writer.flush()?;
+        writer.into_inner()?.sync_all()?;
+        Ok(stats)
+    }
+}
+
+struct NativeGifEncoder {
+    encoder: gif::Encoder<BufWriter<File>>,
+    width: u16,
+    height: u16,
+    fps: u32,
+    speed: i32,
+    scratch: Vec<u8>,
+}
+
+impl NativeGifEncoder {
+    fn new(path: &Path, width: u32, height: u32, fps: u32, speed: i32) -> Result<Self, BoxError> {
+        let w = u16::try_from(width).map_err(|_| "GIF width exceeds u16 limit.")?;
+        let h = u16::try_from(height).map_err(|_| "GIF height exceeds u16 limit.")?;
+        let file = File::create(path)?;
+        let mut encoder = gif::Encoder::new(BufWriter::new(file), w, h, &[])
+            .map_err(|err| format!("Could not initialize GIF encoder: {err}"))?;
+        encoder
+            .set_repeat(gif::Repeat::Infinite)
+            .map_err(|err| format!("Could not configure GIF looping: {err}"))?;
+        Ok(Self {
+            encoder,
+            width: w,
+            height: h,
+            fps: fps.max(1),
+            speed,
+            scratch: vec![0u8; usize::from(w) * usize::from(h) * 4],
+        })
+    }
+
+    fn encode_frame(&mut self, frame_idx: u32, rgba: &[u8]) -> Result<(), BoxError> {
+        self.scratch.copy_from_slice(rgba);
+        let mut frame =
+            gif::Frame::from_rgba_speed(self.width, self.height, &mut self.scratch, self.speed);
+        frame.delay = frame_delay_centiseconds(frame_idx, self.fps);
+        self.encoder
+            .write_frame(&frame)
+            .map_err(|err| format!("GIF encode failed on frame {frame_idx}: {err}"))?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), BoxError> {
+        let mut writer = self
+            .encoder
+            .into_inner()
+            .map_err(|err| format!("Could not finalize GIF stream: {err}"))?;
+        writer.flush()?;
+        writer.into_inner()?.sync_all()?;
+        Ok(())
+    }
+}
+
+struct PreviewGifSampler {
+    encoder: NativeGifEncoder,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    src_fps: u32,
+    preview_fps: u32,
+    written_frames: u32,
+    resized: Vec<u8>,
+}
+
+impl PreviewGifSampler {
+    fn new(path: &Path, width: u32, height: u32, fps: u32) -> Result<Self, BoxError> {
+        let dst_w = (width.min(PREVIEW_MAX_WIDTH) & !1).max(64);
+        let scaled_h = (u64::from(height) * u64::from(dst_w) / u64::from(width.max(1))) as u32;
+        let dst_h = (scaled_h & !1).max(32);
+        let preview_fps = fps.clamp(1, PREVIEW_MAX_FPS);
+        let encoder =
+            NativeGifEncoder::new(path, dst_w, dst_h, preview_fps, PREVIEW_GIF_QUANT_SPEED)?;
+        Ok(Self {
+            encoder,
+            src_w: width,
+            src_h: height,
+            dst_w,
+            dst_h,
+            src_fps: fps.max(1),
+            preview_fps,
+            written_frames: 0,
+            resized: vec![0u8; dst_w as usize * dst_h as usize * 4],
+        })
+    }
+
+    fn maybe_sample(&mut self, frame_idx: u32, rgba: &[u8]) -> Result<(), BoxError> {
+        let due = self.written_frames == 0
+            || u64::from(frame_idx) * u64::from(self.preview_fps)
+                >= u64::from(self.written_frames) * u64::from(self.src_fps);
+        if !due {
+            return Ok(());
+        }
+        if self.src_w == self.dst_w && self.src_h == self.dst_h {
+            self.encoder.encode_frame(self.written_frames, rgba)?;
+        } else {
+            downsample_rgba(
+                rgba,
+                self.src_w,
+                self.src_h,
+                self.dst_w,
+                self.dst_h,
+                &mut self.resized,
+            );
+            self.encoder
+                .encode_frame(self.written_frames, &self.resized)?;
+        }
+        self.written_frames += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), BoxError> {
+        self.encoder.finish()
+    }
+}
+
+fn target_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
+    let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps);
+    ((pixels_per_sec * 22) / 100).clamp(800_000, 8_000_000) as u32
+}
+
+fn frame_delay_centiseconds(frame_idx: u32, fps: u32) -> u16 {
+    let fps = u64::from(fps.max(1));
+    let prev = (u64::from(frame_idx) * 100) / fps;
+    let next = (u64::from(frame_idx + 1) * 100) / fps;
+    next.saturating_sub(prev).max(1) as u16
+}
+
+fn downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, dst: &mut [u8]) {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_stride = sw * 4;
+    let dst_stride = dw * 4;
+
+    let mut x_map = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx = ((dx * sw) / dw).min(sw.saturating_sub(1));
+        x_map.push(sx * 4);
+    }
+
+    for dy in 0..dh {
+        let sy = ((dy * sh) / dh).min(sh.saturating_sub(1));
+        let src_row = &src[sy * src_stride..(sy + 1) * src_stride];
+        let dst_row = &mut dst[dy * dst_stride..(dy + 1) * dst_stride];
+        for (dx, &sx_off) in x_map.iter().enumerate() {
+            let d = dx * 4;
+            dst_row[d..d + 4].copy_from_slice(&src_row[sx_off..sx_off + 4]);
+        }
+    }
 }
 
 pub(super) fn render_to_staging(ctx: RenderContext<'_>) -> Result<PendingMotion, BoxError> {
@@ -108,23 +369,26 @@ pub(super) fn render_to_staging(ctx: RenderContext<'_>) -> Result<PendingMotion,
         (ctx.spec.spec.format == VideoFormat::Mp4).then(|| staging.path().join("preview.gif"));
 
     (ctx.on_progress)("Rendering and encoding motion clip…");
-    let mut child = spawn_encoder(
-        ctx.ffmpeg_bin,
-        ctx.mp4_encoder,
-        width,
-        height,
-        fps,
-        ctx.spec.spec.format,
-        &staged_video,
-    )?;
-    let stderr_handle = spawn_stderr_collector(&mut child);
-    let mut stdin = BufWriter::with_capacity(
-        (width as usize * height as usize * 4).min(4 * 1024 * 1024),
-        child
-            .stdin
-            .take()
-            .ok_or("Could not open FFmpeg stdin pipe.")?,
-    );
+    let mut encoder = match ctx.spec.spec.format {
+        VideoFormat::Mp4 => ClipEncoder::Mp4 {
+            video: Box::new(NativeMp4Encoder::new(&staged_video, width, height, fps)?),
+            preview: PreviewGifSampler::new(
+                staged_preview
+                    .as_deref()
+                    .expect("MP4 clips always generate a preview GIF"),
+                width,
+                height,
+                fps,
+            )?,
+        },
+        VideoFormat::Gif => ClipEncoder::Gif(NativeGifEncoder::new(
+            &staged_video,
+            width,
+            height,
+            fps,
+            GIF_QUANT_SPEED,
+        )?),
+    };
 
     let frame_bytes = width as usize * height as usize * 4;
     let mut current_frame = vec![0u8; frame_bytes];
@@ -134,12 +398,7 @@ pub(super) fn render_to_staging(ctx: RenderContext<'_>) -> Result<PendingMotion,
     let mut poster_saved = false;
 
     for frame_idx in 0..total_frames {
-        if let Err(err) = check_cancelled(ctx.cancel, deadline) {
-            drop(stdin);
-            kill_child(&mut child);
-            let _ = stderr_handle.join();
-            return Err(err);
-        }
+        check_cancelled(ctx.cancel, deadline)?;
 
         let time_ms = ((u64::from(frame_idx) * 1000) / u64::from(fps)) as u32;
         compose_frame(
@@ -159,33 +418,28 @@ pub(super) fn render_to_staging(ctx: RenderContext<'_>) -> Result<PendingMotion,
             poster_saved = true;
         }
 
-        if let Err(err) = stdin.write_all(&current_frame) {
-            drop(stdin);
-            kill_child(&mut child);
-            let stderr = stderr_handle.join().unwrap_or_default();
-            return Err(format!("FFmpeg stopped accepting frames: {err}. {stderr}").into());
+        match &mut encoder {
+            ClipEncoder::Mp4 { video, preview } => {
+                video.encode_frame(frame_idx, &current_frame)?;
+                preview.maybe_sample(frame_idx, &current_frame)?;
+            }
+            ClipEncoder::Gif(gif) => {
+                gif.encode_frame(frame_idx, &current_frame)?;
+            }
         }
     }
 
-    if let Err(err) = stdin.flush() {
-        drop(stdin);
-        kill_child(&mut child);
-        let _ = stderr_handle.join();
-        return Err(format!("Could not flush frames to FFmpeg: {err}").into());
-    }
-    drop(stdin);
-
-    let status = wait_child_cancellable(&mut child, ctx.cancel, deadline)?;
-    let stderr = stderr_handle.join().unwrap_or_default();
-    if !status.success() {
-        let detail = stderr.trim();
-        let detail = if detail.is_empty() {
-            format!("exit status {status}")
-        } else {
-            detail.to_owned()
-        };
-        return Err(format!("FFmpeg failed to encode clip: {detail}").into());
-    }
+    let mp4_stats = match encoder {
+        ClipEncoder::Mp4 { video, preview } => {
+            let stats = video.finish()?;
+            preview.finish()?;
+            Some(stats)
+        }
+        ClipEncoder::Gif(gif) => {
+            gif.finish()?;
+            None
+        }
+    };
 
     if !poster_saved {
         save_poster(&staged_poster, width, height, &current_frame)?;
@@ -195,25 +449,10 @@ pub(super) fn render_to_staging(ctx: RenderContext<'_>) -> Result<PendingMotion,
     (ctx.on_progress)("Validating motion output…");
     validate_output(
         &staged_video,
+        staged_preview.as_deref(),
         &ctx.spec,
-        ctx.ffprobe_bin,
-        ctx.cancel,
-        deadline,
+        mp4_stats,
     )?;
-
-    if let Some(preview_path) = &staged_preview {
-        check_cancelled(ctx.cancel, deadline)?;
-        (ctx.on_progress)("Generating motion preview…");
-        generate_preview_gif(
-            ctx.ffmpeg_bin,
-            &staged_video,
-            preview_path,
-            width,
-            fps,
-            ctx.cancel,
-            deadline,
-        )?;
-    }
 
     check_cancelled(ctx.cancel, deadline)?;
     let clip = MotionClip::from_validated(&ctx.spec);
@@ -236,153 +475,11 @@ fn check_cancelled(cancel: &CancellationToken, deadline: Instant) -> Result<(), 
     Ok(())
 }
 
-fn kill_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn wait_child_cancellable(
-    child: &mut Child,
-    cancel: &CancellationToken,
-    deadline: Instant,
-) -> Result<std::process::ExitStatus, BoxError> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if let Err(err) = check_cancelled(cancel, deadline) {
-            kill_child(child);
-            return Err(err);
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn spawn_stderr_collector(child: &mut Child) -> thread::JoinHandle<String> {
-    let stderr = child.stderr.take();
-    thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(pipe) = stderr {
-            let _ = pipe.take(8192).read_to_end(&mut out);
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    })
-}
-
-fn spawn_encoder(
-    ffmpeg_bin: &str,
-    mp4_encoder: &str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    format: VideoFormat,
-    output: &Path,
-) -> Result<Child, BoxError> {
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "rgba",
-        "-video_size",
-        &format!("{width}x{height}"),
-        "-framerate",
-        &fps.to_string(),
-        "-i",
-        "pipe:0",
-        "-an",
-    ]);
-
-    match format {
-        VideoFormat::Mp4 => {
-            match mp4_encoder {
-                "libx264" => {
-                    cmd.args(["-c:v", "libx264", "-preset", "fast", "-crf", "20"]);
-                }
-                "libopenh264" => {
-                    cmd.args(["-c:v", "libopenh264"]);
-                }
-                _ => {
-                    cmd.args(["-c:v", "mpeg4", "-q:v", "4"]);
-                }
-            }
-            cmd.args([
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-            ]);
-        }
-        VideoFormat::Gif => {
-            cmd.args([
-                "-vf",
-                "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer",
-                "-loop",
-                "0",
-                "-f",
-                "gif",
-            ]);
-        }
-    }
-
-    cmd.arg(output)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    cmd.spawn()
-        .map_err(|err| format!("Could not launch FFmpeg ({ffmpeg_bin}): {err}").into())
-}
-
-fn generate_preview_gif(
-    ffmpeg_bin: &str,
-    source_mp4: &Path,
-    output_gif: &Path,
-    width: u32,
-    fps: u32,
-    cancel: &CancellationToken,
-    deadline: Instant,
-) -> Result<(), BoxError> {
-    let preview_width = (width.min(PREVIEW_MAX_WIDTH) & !1).max(64);
-    let preview_fps = fps.clamp(1, PREVIEW_MAX_FPS);
-    let filter = format!(
-        "fps={preview_fps},scale={preview_width}:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse=dither=bayer"
-    );
-    let mut child = Command::new(ffmpeg_bin)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(source_mp4)
-        .args(["-vf", &filter, "-loop", "0", "-f", "gif"])
-        .arg(output_gif)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("Could not launch FFmpeg for preview: {err}"))?;
-    let stderr_handle = spawn_stderr_collector(&mut child);
-    let status = wait_child_cancellable(&mut child, cancel, deadline)?;
-    let stderr = stderr_handle.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("Could not generate preview GIF: {}", stderr.trim()).into());
-    }
-    let meta = fs::metadata(output_gif)?;
-    if meta.len() == 0 {
-        return Err("Generated preview GIF is empty.".into());
-    }
-    Ok(())
-}
-
 fn validate_output(
     path: &Path,
+    preview_path: Option<&Path>,
     spec: &ValidatedSpec,
-    ffprobe_bin: &str,
-    cancel: &CancellationToken,
-    deadline: Instant,
+    mp4_stats: Option<MuxerStats>,
 ) -> Result<(), BoxError> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() || meta.len() == 0 {
@@ -400,6 +497,30 @@ fn validate_output(
             if n < 8 || &header[4..8] != b"ftyp" {
                 return Err("Rendered MP4 does not have a valid container header.".into());
             }
+            if let Some(stats) = mp4_stats {
+                if stats.video_frames != u64::from(spec.total_frames) {
+                    return Err(format!(
+                        "Rendered MP4 frame count ({}) did not match expected {}.",
+                        stats.video_frames, spec.total_frames
+                    )
+                    .into());
+                }
+                let expected = f64::from(spec.total_duration_ms) / 1000.0;
+                let tolerance = (2.0 / f64::from(spec.fps)).max(0.25);
+                if (stats.duration_secs - expected).abs() > tolerance {
+                    return Err(format!(
+                        "Rendered clip duration ({:.2}s) did not match expected {expected:.2}s.",
+                        stats.duration_secs
+                    )
+                    .into());
+                }
+            }
+            if let Some(preview) = preview_path {
+                let preview_meta = fs::metadata(preview)?;
+                if !preview_meta.is_file() || preview_meta.len() == 0 {
+                    return Err("Generated preview GIF is empty.".into());
+                }
+            }
         }
         VideoFormat::Gif => {
             if n < 6 || (&header[..6] != b"GIF89a" && &header[..6] != b"GIF87a") {
@@ -415,71 +536,6 @@ fn validate_output(
                 return Err(format!(
                     "Rendered GIF dimensions ({gw}×{gh}) did not match requested {}×{}.",
                     spec.spec.width, spec.spec.height
-                )
-                .into());
-            }
-        }
-    }
-
-    if let Ok(mut child) = Command::new(ffprobe_bin)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,codec_name",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        let probe_deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
-        let stdout_pipe = child.stdout.take();
-        let stdout_handle = thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(pipe) = stdout_pipe {
-                let _ = pipe.take(32_768).read_to_end(&mut out);
-            }
-            out
-        });
-        let stderr_handle = spawn_stderr_collector(&mut child);
-        let status = wait_child_cancellable(&mut child, cancel, probe_deadline)?;
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
-        if !status.success() {
-            return Err(format!("Output validation failed: {}", stderr.trim()).into());
-        }
-        let info: serde_json::Value = serde_json::from_slice(&stdout)
-            .map_err(|_| "Could not parse ffprobe output metadata.")?;
-        let stream = info["streams"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .ok_or("Rendered file contains no video stream.")?;
-        let probed_w = stream["width"].as_u64().unwrap_or(0) as u32;
-        let probed_h = stream["height"].as_u64().unwrap_or(0) as u32;
-        if probed_w != spec.spec.width || probed_h != spec.spec.height {
-            return Err(format!(
-                "Rendered clip resolution ({probed_w}×{probed_h}) did not match {}×{}.",
-                spec.spec.width, spec.spec.height
-            )
-            .into());
-        }
-        if let Some(duration) = info["format"]["duration"]
-            .as_str()
-            .and_then(|s| s.parse::<f64>().ok())
-        {
-            let expected = f64::from(spec.total_duration_ms) / 1000.0;
-            let tolerance = (2.0 / f64::from(spec.fps)).max(0.25);
-            if (duration - expected).abs() > tolerance {
-                return Err(format!(
-                    "Rendered clip duration ({duration:.2}s) did not match expected {expected:.2}s."
                 )
                 .into());
             }

@@ -119,9 +119,8 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let count = chat.motion_images.len();
-        let ffmpeg = crate::motion::ffmpeg_status();
         let missing_model = self.provider.profile().is_none();
-        if count == 0 && ffmpeg.is_ok() && !missing_model {
+        if count == 0 && !missing_model {
             return None;
         }
         Some(
@@ -216,9 +215,6 @@ impl Desktop {
                                 })),
                         )
                 }))
-                .when_some(ffmpeg.err(), |panel, error| {
-                    panel.child(div().text_xs().text_color(rgb(0xac3640)).child(error))
-                })
                 .when(missing_model, |panel| {
                     panel.child(div().text_xs().text_color(rgb(MUTED)).child(
                         "Configure a model with tool calling to render motion clips by prompt.",

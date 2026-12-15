@@ -154,18 +154,18 @@ in Rust (no Python or LibreOffice required).
 ## Motion
 
 Choose **Motion** to create local MP4 videos or animated GIFs from attached
-images, titles, and transitions on an explicit timeline. Motion requires
-`ffmpeg` on `PATH` (with `libx264`, `libopenh264`, or `mpeg4` for MP4) and a
-chat model with tool calling.
+images, titles, and transitions on an explicit timeline. Motion encodes MP4
+(H.264 via embedded OpenH264 + native MP4 muxing) and GIF natively in Rust (no
+FFmpeg required) and uses a chat model with tool calling.
 
 1. Select **Motion** in the composer. Choose **Add images**, drop up to 8 PNG,
    JPEG, or WebP files onto the composer, or paste an image. Reorder attached
    images with `↑` / `↓`; they are referenced as `img-1`, `img-2`, and so on.
 2. Describe the clip—for example,
    `Create a 5-second MP4 combining img-1 and img-2 with a fade transition and the title "Summer Collection".`
-3. Frames render locally with `cosmic-text` text overlays and pipe directly into
-   `ffmpeg` using host-validated arguments in a staging directory. Select
-   **Stop** at any time to terminate `ffmpeg` and remove partial files.
+3. Frames render locally with `cosmic-text` text overlays and encode in-process
+   into a staging directory. Select **Stop** at any time to cancel rendering
+   and remove partial files.
 4. Review the timeline summary and play or pause the inline preview directly in
    the conversation. Choose **Save as…** to export a copy (requiring a new file
    name, inside the registered folder for projects).
@@ -213,7 +213,7 @@ scalable SVG icon, and `install.sh` / `uninstall.sh` for `~/.local`):
 The archive is written to `dist/loccle-desktop-<version>-linux-<arch>.tar.gz`
 with a `.sha256` checksum. Extract it and run `./install.sh` to install under
 `~/.local` (or set `PREFIX=/your/prefix`). A clean installation opens directly
-in Chat; missing optional tools (`ffmpeg`, `git`) report specific install
+in Chat; missing optional tools (`git`) report specific install
 guidance in Settings and `--check-deps` while keeping unrelated skills usable.
 
 ## Verify
@@ -263,7 +263,7 @@ cargo test --locked libreoffice_converts_generated_pptx_to_pdf -- --ignored
 
 Run the optional Motion integration test against your configured chat model. It
 sends a synthetic 5-second two-image timeline prompt while rendering frames and
-encoding locally with FFmpeg.
+encoding locally in Rust.
 
 ```sh
 cargo test --locked configured_motion_skill_smoke -- --ignored

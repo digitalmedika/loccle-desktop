@@ -3,8 +3,6 @@ mod render;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::OnceLock,
 };
 
 use serde::{Deserialize, Serialize};
@@ -372,28 +370,12 @@ impl Job {
         cancel: &CancellationToken,
         on_progress: &(dyn Fn(&'static str) + Send + Sync),
     ) -> Result<PendingMotion, BoxError> {
-        let encoder = ffmpeg_status().map_err(BoxError::from)?;
-        self.render_with_bins(spec, "ffmpeg", "ffprobe", encoder, cancel, on_progress)
-    }
-
-    pub(crate) fn render_with_bins(
-        &self,
-        spec: MotionSpec,
-        ffmpeg_bin: &str,
-        ffprobe_bin: &str,
-        mp4_encoder: &str,
-        cancel: &CancellationToken,
-        on_progress: &(dyn Fn(&'static str) + Send + Sync),
-    ) -> Result<PendingMotion, BoxError> {
         let validated = spec.validate(self.images.len())?;
         render::render_to_staging(render::RenderContext {
             store: &self.store,
             image_store: &self.image_store,
             images: &self.images,
             spec: validated,
-            ffmpeg_bin,
-            ffprobe_bin,
-            mp4_encoder,
             cancel,
             on_progress,
         })
@@ -686,36 +668,6 @@ fn sanitize_stem(value: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-pub fn ffmpeg_status() -> Result<&'static str, &'static str> {
-    static DETECTED: OnceLock<Result<&'static str, &'static str>> = OnceLock::new();
-    *DETECTED.get_or_init(|| detect_ffmpeg("ffmpeg"))
-}
-
-fn detect_ffmpeg(bin: &str) -> Result<&'static str, &'static str> {
-    let output = Command::new(bin)
-        .args(["-hide_banner", "-encoders"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| "FFmpeg is required for Motion. Install ffmpeg and ensure it is on PATH.")?;
-    if !output.status.success() {
-        return Err("FFmpeg did not respond cleanly. Check your ffmpeg installation.");
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for candidate in ["libx264", "libopenh264", "mpeg4"] {
-        if text
-            .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some(candidate))
-        {
-            return Ok(candidate);
-        }
-    }
-    Err(
-        "FFmpeg was found, but no supported MP4 video encoder (libx264, libopenh264, or mpeg4) is available.",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,10 +749,6 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_overlay.validate(0).is_err());
-
-        // Missing FFmpeg reports clear guidance
-        let err = detect_ffmpeg("nonexistent-ffmpeg-binary-loccle-test").unwrap_err();
-        assert!(err.contains("FFmpeg"));
     }
 
     #[test]
@@ -855,6 +803,17 @@ mod tests {
         assert!(motion_store.video_path(&clip).is_file());
         assert!(motion_store.poster_path(&clip).is_file());
         assert!(motion_store.preview_path(&clip).is_file());
+
+        // Verify MP4 has valid fast-start container layout (ftyp, moov before mdat, avc1 codec)
+        let mp4_bytes = fs::read(motion_store.video_path(&clip)).unwrap();
+        assert_eq!(&mp4_bytes[4..8], b"ftyp");
+        let moov_pos = mp4_bytes.windows(4).position(|w| w == b"moov").unwrap();
+        let mdat_pos = mp4_bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        assert!(moov_pos < mdat_pos, "Expected fast-start moov before mdat");
+        assert!(
+            mp4_bytes.windows(4).any(|w| w == b"avc1"),
+            "Expected H.264 avc1 sample entry in MP4"
+        );
 
         // Source images untouched
         assert_eq!(fs::read(root.join("slide1.png")).unwrap(), originals[0]);

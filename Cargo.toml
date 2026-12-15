@@ -18,6 +18,9 @@ tempfile = "3"
 tokio-util = "0.7"
 url = "2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+gif = "0.14.2"
+openh264 = "0.9.10"
+muxide = { version = "0.5.0", default-features = false }
 cosmic-text = "0.19.0"
 similar = "2.7.0"
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -1069,11 +1069,6 @@ impl Desktop {
             if self.importing == Some(id) {
                 return;
             }
-            if let Err(error) = crate::motion::ffmpeg_status() {
-                self.error = Some(error.into());
-                cx.notify();
-                return;
-            }
             let Some(motion_store) = self.storage.as_ref().map(Storage::motion) else {
                 self.error = Some("Motion needs local workspace storage.".into());
                 cx.notify();
