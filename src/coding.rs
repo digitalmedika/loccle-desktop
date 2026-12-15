@@ -1,10 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
+use loccle::ToolPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
@@ -92,9 +93,98 @@ pub enum ApprovalPreview {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodingMode {
+    /// Autonomous mode: auto-approves reads, searches, file patches, and shell commands.
+    #[default]
+    Auto,
+    /// Vibe-coding mode: auto-approves reads, searches, and file patches; asks before shell commands.
+    Vibe,
+    /// Review-first mode: auto-approves reads and searches; asks before file patches and shell commands.
+    Safe,
+    /// Planning mode: read-only tools only; file patches and shell commands are disabled.
+    Plan,
+}
+
+impl CodingMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Vibe, Self::Safe, Self::Plan];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Vibe => "VIBE",
+            Self::Safe => "SAFE",
+            Self::Plan => "PLAN",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Auto => "auto-approve all",
+            Self::Vibe => "auto-patch, ask shell",
+            Self::Safe => "ask edits & shell",
+            Self::Plan => "read-only planning",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Auto => "zap",
+            Self::Vibe => "rocket",
+            Self::Safe => "shield-check",
+            Self::Plan => "compass",
+        }
+    }
+
+    pub fn system_prompt_addon(self) -> &'static str {
+        match self {
+            Self::Auto => {
+                "Active mode: AUTO (Autonomous). All workspace tools including `apply_patch` and `run_commands` are auto-approved. Verify your edits by running tests/checks and report concise results."
+            }
+            Self::Vibe => {
+                "Active mode: VIBE (Build). You can read, search, edit files with `apply_patch`, and run verification commands (shell commands require user confirmation). Keep changes focused, clean, and well-tested."
+            }
+            Self::Safe => {
+                "Active mode: SAFE (Review). Every file modification (`apply_patch`) and shell command (`run_commands`) requires explicit user approval. Keep patches minimal and explain intent clearly before calling write tools."
+            }
+            Self::Plan => {
+                "Active mode: PLAN (Read-Only). Do NOT attempt to modify files or execute shell commands. Inspect the codebase using read/search tools and produce a concrete, actionable technical plan."
+            }
+        }
+    }
+
+    pub fn tool_policies(self) -> HashMap<String, ToolPolicy> {
+        let mut policies = HashMap::new();
+        policies.insert("read_files".into(), ToolPolicy::auto_approved());
+        policies.insert("search_codebase".into(), ToolPolicy::auto_approved());
+        match self {
+            Self::Auto => {
+                policies.insert("apply_patch".into(), ToolPolicy::auto_approved());
+                policies.insert("run_commands".into(), ToolPolicy::auto_approved());
+                policies.insert("*".into(), ToolPolicy::auto_approved());
+            }
+            Self::Vibe => {
+                policies.insert("apply_patch".into(), ToolPolicy::auto_approved());
+                policies.insert("run_commands".into(), ToolPolicy::require_approval());
+            }
+            Self::Safe => {
+                policies.insert("apply_patch".into(), ToolPolicy::require_approval());
+                policies.insert("run_commands".into(), ToolPolicy::require_approval());
+            }
+            Self::Plan => {
+                policies.insert("apply_patch".into(), ToolPolicy::disabled());
+                policies.insert("run_commands".into(), ToolPolicy::disabled());
+            }
+        }
+        policies
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Job {
     pub root: PathBuf,
+    pub mode: CodingMode,
     pub checkpoints: bool,
 }
 

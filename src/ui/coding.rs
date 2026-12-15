@@ -121,97 +121,130 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn coding_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
-        let mut panel = column().gap_1();
-        match &chat.project {
-            None => {
-                panel = panel.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0xf6f6fa))
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(
-                            "Chat mode discusses code without file or shell access. Add a Project folder to edit files and run checks.",
-                        ),
-                );
-            }
-            Some(root) => {
-                let has_git = crate::coding::is_git_repo(root);
-                let pill = |id: &'static str, active: bool, label: &'static str| {
-                    div()
-                        .id(id)
+    pub(super) fn coding_mode_picker_panel(
+        &self,
+        active_mode: crate::coding::CodingMode,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let cols = if self.narrow_window { 1 } else { 2 };
+        let mut grid = column().gap_2();
+        for chunk in crate::coding::CodingMode::ALL.chunks(cols) {
+            let mut line = row().gap_2();
+            for &mode in chunk {
+                let selected = mode == active_mode;
+                line = line.child(
+                    row()
+                        .id(SharedString::from(format!("pick-mode-{}", mode.label())))
+                        .flex_1()
+                        .min_w_0()
                         .cursor_pointer()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
                         .border_1()
-                        .when(active, |el| {
-                            el.bg(rgb(PALE))
-                                .border_color(rgb(ACCENT))
-                                .text_color(rgb(ACCENT))
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(!active, |el| {
+                        .when(selected, |el| el.bg(rgb(PALE)).border_color(rgb(ACCENT)))
+                        .when(!selected, |el| {
                             el.bg(rgb(0xfafafd))
                                 .border_color(rgb(LINE))
-                                .text_color(rgb(MUTED))
-                                .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                .hover(|h| h.bg(rgb(0xf3f3f8)).border_color(rgb(0xcbcad8)))
                         })
-                        .child(label)
-                };
-                panel = panel
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap_1()
-                            .when(has_git, |line| {
-                                line.child(
-                                    pill(
-                                        "coding-checkpoints",
-                                        chat.coding_checkpoints,
-                                        if chat.coding_checkpoints {
-                                            "Git checkpoints: On"
-                                        } else {
-                                            "Git checkpoints: Off"
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
-                                            let chat = &mut view.chats[view.active];
-                                            chat.coding_checkpoints = !chat.coding_checkpoints;
-                                            view.save(cx);
-                                        },
-                                    )),
+                        .child(icon(
+                            mode.icon(),
+                            if selected { ACCENT } else { MUTED },
+                            16.,
+                        ))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if selected { rgb(ACCENT) } else { rgb(INK) })
+                                        .truncate()
+                                        .child(mode.label()),
                                 )
-                            })
-                            .when(!has_git, |line| {
-                                line.child(
+                                .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(MUTED))
-                                        .child("No Git repo · checkpoints unavailable"),
-                                )
-                            }),
-                    )
+                                        .truncate()
+                                        .child(mode.subtitle()),
+                                ),
+                        )
+                        .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.chats[view.active].coding_mode = mode;
+                            view.coding_mode_menu_open = false;
+                            view.error = None;
+                            view.save(cx);
+                        })),
+                );
+            }
+            grid = grid.child(line);
+        }
+        column()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(white())
+            .shadow_md()
+            .child(
+                row()
+                    .justify_between()
                     .child(
                         div()
                             .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(MUTED))
-                            .child("Reads and searches run automatically inside the project folder. Patches and shell commands always require approval."),
-                    );
-                if self.provider.profile().is_none() {
-                    panel =
-                        panel.child(div().text_xs().text_color(rgb(MUTED)).child(
-                            "Configure a model with tool calling to use project coding tools.",
-                        ));
-                }
-            }
+                            .child("Coding mode"),
+                    )
+                    .child(
+                        div()
+                            .id("close-mode-menu")
+                            .cursor_pointer()
+                            .p_1()
+                            .rounded_md()
+                            .hover(|h| h.bg(rgb(0xf0f0f5)))
+                            .child(icon("x", MUTED, 14.))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.coding_mode_menu_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(grid)
+    }
+
+    pub(super) fn coding_controls(
+        &self,
+        chat: &Chat,
+        _cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        match &chat.project {
+            None => Some(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0xf6f6fa))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(
+                        "Chat mode discusses code without file or shell access. Add a Project folder to edit files and run checks.",
+                    ),
+            ),
+            Some(_) if self.provider.profile().is_none() => Some(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Configure a model with tool calling to use project coding tools."),
+            ),
+            Some(_) => None,
         }
-        panel
     }
 
     pub(super) fn approval_panel(

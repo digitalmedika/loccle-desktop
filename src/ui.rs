@@ -15,8 +15,12 @@ use crate::{
 use gpui_kit::{
     base::Disableable,
     component::{
+        Sizable as _,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        shimmer::ShimmerText,
+        spinner::Spinner,
+        text::TextView,
     },
     prelude::FluentBuilder as _,
     *,
@@ -123,14 +127,15 @@ impl Turn {
 
     fn answer(&self) -> String {
         if matches!(self.status, TurnStatus::Running) {
-            return self.streaming.clone();
+            return self.streaming.trim_start_matches(['\r', '\n']).to_owned();
         }
         self.messages
             .iter()
             .filter(|m| m.role == AgentMessageRole::Assistant)
-            .map(AgentMessage::text)
+            .map(|m| m.text().trim().to_owned())
+            .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n\n")
     }
 
     fn model_history(&self) -> Vec<AgentMessage> {
@@ -183,6 +188,8 @@ struct Chat {
     motion_images: Vec<ImageFile>,
     #[serde(default)]
     deck_theme: crate::presentation::DeckTheme,
+    #[serde(default)]
+    coding_mode: crate::coding::CodingMode,
     #[serde(default)]
     coding_checkpoints: bool,
     #[serde(skip)]
@@ -305,6 +312,7 @@ pub struct Desktop {
     expanded_diff: Option<(usize, usize)>,
     restoring_checkpoint: bool,
     skill_menu_open: bool,
+    coding_mode_menu_open: bool,
     sidebar_visible: bool,
     compact_drawer_open: bool,
     narrow_window: bool,
@@ -430,6 +438,7 @@ impl Desktop {
             expanded_diff: None,
             restoring_checkpoint: false,
             skill_menu_open: false,
+            coding_mode_menu_open: false,
             sidebar_visible: true,
             compact_drawer_open: false,
             narrow_window: false,
@@ -470,6 +479,7 @@ impl Desktop {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skill_menu_open = false;
+        self.coding_mode_menu_open = false;
         self.compact_drawer_open = false;
         self.settings = Some(ProviderForm::new(window, cx, self.provider.profile()));
         cx.notify();
@@ -487,6 +497,9 @@ impl Desktop {
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.skill_menu_open {
             self.skill_menu_open = false;
+            cx.notify();
+        } else if self.coding_mode_menu_open {
+            self.coding_mode_menu_open = false;
             cx.notify();
         } else if self.compact_drawer_open {
             self.compact_drawer_open = false;
@@ -548,6 +561,7 @@ impl Desktop {
         self.playing_motion = None;
         self.expanded_diff = None;
         self.skill_menu_open = false;
+        self.coding_mode_menu_open = false;
         self.compact_drawer_open = false;
         self.settings = None;
         self.error = None;
@@ -733,6 +747,7 @@ impl Desktop {
             let tools = match chat.project.clone() {
                 Some(root) => RunTools::Coding(crate::coding::Job {
                     root,
+                    mode: chat.coding_mode,
                     checkpoints: chat.coding_checkpoints,
                 }),
                 None => RunTools::CodingChat,
@@ -855,6 +870,7 @@ impl Desktop {
         };
         self.error = None;
         self.skill_menu_open = false;
+        self.coding_mode_menu_open = false;
         self.run = Some(Run {
             chat: id,
             stop: Some(stop),
@@ -904,7 +920,14 @@ impl Desktop {
                         let turn_idx = chat.turns.len().saturating_sub(1);
                         let turn = chat.turns.last_mut().unwrap();
                         match event {
-                            Update::Text(s) => turn.streaming.push_str(&s),
+                            Update::Text(s) => {
+                                if !s.trim().is_empty()
+                                    && let Some(run) = &mut this.run
+                                {
+                                    run.progress = None;
+                                }
+                                turn.streaming.push_str(&s);
+                            }
                             Update::Progress(stage) => {
                                 if let Some(run) = &mut this.run {
                                     run.progress = Some(stage);
@@ -1032,7 +1055,7 @@ impl Desktop {
             ))
             .child(div().flex_1().truncate().child(self.chats[id].title()))
             .when(self.run.as_ref().is_some_and(|r| r.chat == id), |el| {
-                el.child(div().size_2().rounded_full().bg(rgb(ACCENT)))
+                el.child(Spinner::new().xsmall().color(rgb(ACCENT).into()))
             })
             .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
     }
@@ -1844,10 +1867,26 @@ impl Desktop {
             .when_some(
                 self.run
                     .as_ref()
-                    .filter(|_| !other)
+                    .filter(|run| !other && run.approval.is_none())
                     .and_then(|run| run.progress),
                 |composer, progress| {
-                    composer.child(div().text_sm().text_color(rgb(MUTED)).child(progress))
+                    composer.child(
+                        row()
+                            .px_3()
+                            .py_1()
+                            .rounded_lg()
+                            .bg(rgb(0xf6f6fa))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .gap_2()
+                            .child(Spinner::new().small().color(rgb(ACCENT).into()))
+                            .child(
+                                ShimmerText::new(progress)
+                                    .id("composer-progress-shimmer")
+                                    .text_xs()
+                                    .text_color(rgb(MUTED)),
+                            ),
+                    )
                 },
             )
             .when_some(approval, |composer, approval| {
@@ -1862,6 +1901,13 @@ impl Desktop {
             .when(self.skill_menu_open && !busy, |composer| {
                 composer.child(self.skill_picker_panel(chat.skill, cx))
             })
+            .when(
+                self.coding_mode_menu_open
+                    && chat.skill == Skill::Coding
+                    && chat.project.is_some()
+                    && !busy,
+                |composer| composer.child(self.coding_mode_picker_panel(chat.coding_mode, cx)),
+            )
             .child(
                 column()
                     .id("message-composer")
@@ -1952,7 +1998,8 @@ impl Desktop {
                             .when_some(self.motion_controls(chat, cx), |c, panel| c.child(panel))
                     })
                     .when(chat.skill == Skill::Coding && !busy, |composer| {
-                        composer.child(self.coding_controls(chat, cx))
+                        composer
+                            .when_some(self.coding_controls(chat, cx), |c, panel| c.child(panel))
                     })
                     .when(chat.skill == Skill::PowerPoint && !busy, |composer| {
                         composer.child(self.presentation_controls(chat, cx))
@@ -2010,6 +2057,9 @@ impl Desktop {
                                                     .on_click(cx.listener(|view, _, _, cx| {
                                                         view.skill_menu_open =
                                                             !view.skill_menu_open;
+                                                        if view.skill_menu_open {
+                                                            view.coding_mode_menu_open = false;
+                                                        }
                                                         cx.notify();
                                                     }))
                                             })
@@ -2026,6 +2076,120 @@ impl Desktop {
                                                 MUTED,
                                                 13.,
                                             )),
+                                    )
+                                    .when(
+                                        chat.skill == Skill::Coding && chat.project.is_some(),
+                                        |toolbar| {
+                                            let has_git = chat
+                                                .project
+                                                .as_deref()
+                                                .is_some_and(crate::coding::is_git_repo);
+                                            toolbar
+                                                .child(
+                                                    row()
+                                                        .id("coding-mode-selector")
+                                                        .gap_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_lg()
+                                                        .border_1()
+                                                        .when(self.coding_mode_menu_open, |el| {
+                                                            el.bg(rgb(PALE))
+                                                                .border_color(rgb(ACCENT))
+                                                                .text_color(rgb(ACCENT))
+                                                        })
+                                                        .when(!self.coding_mode_menu_open, |el| {
+                                                            el.bg(rgb(0xfafafd))
+                                                                .border_color(rgb(LINE))
+                                                                .text_color(rgb(INK))
+                                                        })
+                                                        .when(!busy, |el| {
+                                                            el.cursor_pointer()
+                                                                .hover(|h| {
+                                                                    h.bg(rgb(PALE))
+                                                                        .border_color(rgb(ACCENT))
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |view, _, _, cx| {
+                                                                        view.coding_mode_menu_open =
+                                                                            !view
+                                                                                .coding_mode_menu_open;
+                                                                        if view
+                                                                            .coding_mode_menu_open
+                                                                        {
+                                                                            view.skill_menu_open =
+                                                                                false;
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(icon(
+                                                            chat.coding_mode.icon(),
+                                                            ACCENT,
+                                                            13.,
+                                                        ))
+                                                        .child(chat.coding_mode.label())
+                                                        .child(icon(
+                                                            if self.coding_mode_menu_open {
+                                                                "chevron-up"
+                                                            } else {
+                                                                "chevron-down"
+                                                            },
+                                                            MUTED,
+                                                            13.,
+                                                        )),
+                                                )
+                                                .when(has_git && !busy, |bar| {
+                                                    let enabled = chat.coding_checkpoints;
+                                                    bar.child(
+                                                        row()
+                                                            .id("coding-checkpoints")
+                                                            .cursor_pointer()
+                                                            .gap_1()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_lg()
+                                                            .border_1()
+                                                            .text_xs()
+                                                            .when(enabled, |el| {
+                                                                el.bg(rgb(PALE))
+                                                                    .border_color(rgb(ACCENT))
+                                                                    .text_color(rgb(ACCENT))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                            })
+                                                            .when(!enabled, |el| {
+                                                                el.bg(rgb(0xfafafd))
+                                                                    .border_color(rgb(LINE))
+                                                                    .text_color(rgb(MUTED))
+                                                                    .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                            })
+                                                            .child(icon(
+                                                                "git-branch",
+                                                                if enabled { ACCENT } else { MUTED },
+                                                                13.,
+                                                            ))
+                                                            .child(if enabled {
+                                                                "Checkpoints: On"
+                                                            } else {
+                                                                "Checkpoints"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |view, _, _, cx| {
+                                                                    let chat = &mut view.chats
+                                                                        [view.active];
+                                                                    chat.coding_checkpoints =
+                                                                        !chat.coding_checkpoints;
+                                                                    view.save(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                        },
                                     )
                                     .when(
                                         chat.skill == Skill::General
@@ -2276,71 +2440,113 @@ impl Render for Desktop {
                         .child(div().text_color(rgb(MUTED)).child(hint)),
                 );
         }
+        let active_progress = self
+            .run
+            .as_ref()
+            .filter(|run| run.chat == self.active && run.approval.is_none())
+            .and_then(|run| run.progress);
         for (index, turn) in chat.turns.iter().enumerate() {
-            body =
-                body.child(
-                    column()
-                        .w_full()
-                        .max_w(px(760.))
-                        .px_6()
-                        .gap_4()
-                        .flex_none()
-                        .text_base()
-                        .child(
-                            div().flex().justify_end().child(
-                                div()
-                                    .max_w(relative(0.85))
-                                    .bg(rgb(0xf3f3f8))
-                                    .rounded_xl()
-                                    .px_4()
-                                    .py_3()
-                                    .child(turn.prompt()),
-                            ),
-                        )
-                        .child(
-                            column()
-                                .gap_2()
-                                .child(
-                                    row()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(brand_logo(20.))
-                                        .child("Loccle"),
-                                )
-                                .child(turn.answer()),
-                        )
-                        .when(
-                            turn.office_skill == Some(Skill::Excel)
-                                && matches!(turn.status, TurnStatus::Complete)
-                                && !turn.answer().trim().is_empty(),
-                            |card| card.child(self.report_button(index, cx)),
-                        )
-                        .children(
-                            turn.documents
-                                .iter()
-                                .map(|output| self.document_card(output, cx)),
-                        )
-                        .children(
-                            turn.decks
-                                .iter()
-                                .map(|deck| self.presentation_card(deck, cx)),
-                        )
-                        .children(turn.images.iter().map(|image| {
-                            self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
-                        }))
-                        .children(turn.coding_events.iter().enumerate().map(
-                            |(ev_idx, activity)| {
-                                self.coding_activity_card(index, ev_idx, activity, cx)
-                            },
-                        ))
-                        .children(turn.motions.iter().map(|clip| self.motion_card(clip, cx)))
-                        .when_some(
-                            match &turn.status {
-                                TurnStatus::Incomplete(notice) => Some(notice.clone()),
-                                _ => None,
-                            },
-                            |e, n| e.child(div().text_sm().text_color(rgb(MUTED)).child(n)),
+            let answer = turn.answer();
+            let running_label = matches!(turn.status, TurnStatus::Running)
+                .then(|| active_progress.unwrap_or("Thinking…"));
+            body = body.child(
+                column()
+                    .w_full()
+                    .max_w(px(760.))
+                    .when(self.narrow_window, |c| c.px_3())
+                    .when(!self.narrow_window, |c| c.px_6())
+                    .gap_3()
+                    .flex_none()
+                    .text_sm()
+                    .child(
+                        div().flex().justify_end().child(
+                            div()
+                                .max_w(relative(0.85))
+                                .bg(rgb(0xf3f3f8))
+                                .rounded_xl()
+                                .px_4()
+                                .py_2()
+                                .child(turn.prompt()),
                         ),
-                );
+                    )
+                    .child(
+                        column()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(brand_logo(20.))
+                                    .child("Loccle"),
+                            )
+                            .when(!answer.is_empty(), |col| {
+                                col.child(
+                                    TextView::markdown(
+                                        SharedString::from(format!(
+                                            "answer-{}-{index}",
+                                            self.active
+                                        )),
+                                        answer.clone(),
+                                    )
+                                    .selectable(true),
+                                )
+                            })
+                            .when_some(
+                                running_label.filter(|_| answer.is_empty()),
+                                |col, stage| {
+                                    col.child(
+                                        row()
+                                            .gap_2()
+                                            .py_1()
+                                            .child(Spinner::new().small().color(rgb(ACCENT).into()))
+                                            .child(
+                                                ShimmerText::new(stage)
+                                                    .id(SharedString::from(format!(
+                                                        "turn-progress-{}-{index}",
+                                                        self.active
+                                                    )))
+                                                    .text_sm()
+                                                    .text_color(rgb(MUTED)),
+                                            ),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(
+                        turn.office_skill == Some(Skill::Excel)
+                            && matches!(turn.status, TurnStatus::Complete)
+                            && !answer.trim().is_empty(),
+                        |card| card.child(self.report_button(index, cx)),
+                    )
+                    .children(
+                        turn.documents
+                            .iter()
+                            .map(|output| self.document_card(output, cx)),
+                    )
+                    .children(
+                        turn.decks
+                            .iter()
+                            .map(|deck| self.presentation_card(deck, cx)),
+                    )
+                    .children(turn.images.iter().map(|image| {
+                        self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
+                    }))
+                    .children(
+                        turn.coding_events
+                            .iter()
+                            .enumerate()
+                            .map(|(ev_idx, activity)| {
+                                self.coding_activity_card(index, ev_idx, activity, cx)
+                            }),
+                    )
+                    .children(turn.motions.iter().map(|clip| self.motion_card(clip, cx)))
+                    .when_some(
+                        match &turn.status {
+                            TurnStatus::Incomplete(notice) => Some(notice.clone()),
+                            _ => None,
+                        },
+                        |e, n| e.child(div().text_sm().text_color(rgb(MUTED)).child(n)),
+                    ),
+            );
         }
         let root = div()
             .relative()
@@ -2506,6 +2712,39 @@ mod tests {
         assert_eq!(chat.turns[0].prompt(), "First message");
         assert!(matches!(chat.turns[0].status, TurnStatus::Running));
         assert!(chat.turns[0].streaming.is_empty());
+    }
+
+    #[test]
+    fn turn_answer_skips_empty_tool_call_assistant_messages() {
+        let turn = Turn {
+            messages: vec![
+                loccle::AgentMessage::user("Cek tabel order"),
+                loccle::AgentMessage::new(loccle::AgentMessageRole::Assistant, vec![]),
+                loccle::AgentMessage::new(loccle::AgentMessageRole::Tool, vec![]),
+                loccle::AgentMessage::new(
+                    loccle::AgentMessageRole::Assistant,
+                    vec![loccle::AgentMessagePart::text("   \n\n  ")],
+                ),
+                loccle::AgentMessage::new(loccle::AgentMessageRole::Tool, vec![]),
+                loccle::AgentMessage::new(
+                    loccle::AgentMessageRole::Assistant,
+                    vec![loccle::AgentMessagePart::text(
+                        "\nDiambil dari tabel `transfer`.",
+                    )],
+                ),
+            ],
+            status: TurnStatus::Complete,
+            attachment: None,
+            images: Vec::new(),
+            motions: Vec::new(),
+            remote_image: false,
+            office_skill: None,
+            documents: vec![],
+            decks: vec![],
+            coding_events: vec![],
+            streaming: String::new(),
+        };
+        assert_eq!(turn.answer(), "Diambil dari tabel `transfer`.");
     }
 
     #[test]

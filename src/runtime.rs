@@ -1,5 +1,5 @@
 use crate::artifacts::{Edit, ImageJob, PendingImage};
-use crate::coding::{self, ApprovalPreview, CodingActivity, FileDiffPreview};
+use crate::coding::{self, ApprovalPreview, CodingActivity, CodingMode, FileDiffPreview};
 use crate::{media::MediaJob, provider::Provider};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,8 +15,8 @@ use futures::{
 };
 use loccle::{
     Agent, AgentConfig, AgentEvent, AgentMessage, AgentModel, AgentModelEvent,
-    AgentModelFinishReason, AgentModelRequest, AgentRunStatus, ToolApprovalRequest,
-    ToolApprovalResult, ToolPolicy,
+    AgentModelFinishReason, AgentModelRequest, AgentRunStatus, AgentRuntimeHooks,
+    ToolApprovalRequest, ToolApprovalResult, ToolPolicy,
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -311,8 +311,9 @@ fn run(
             }
             config.cwd = Some(root.clone());
             config.system_prompt = Some(format!(
-                "{}\n\n{}",
+                "{}\n\n{}\n\n{}",
                 crate::skills::coding_instructions()?,
+                job.mode.system_prompt_addon(),
                 coding::workspace_context(&root)
             ));
             config.max_iterations = Some(16);
@@ -323,17 +324,31 @@ fn run(
             config
                 .tools
                 .push(loccle::core::search_codebase_tool().arced());
-            config
-                .tools
-                .push(loccle::core::apply_patch_tool_with_options(fs_opts).arced());
-            config.tools.push(loccle::core::run_commands_tool().arced());
+            if job.mode != CodingMode::Plan {
+                config
+                    .tools
+                    .push(loccle::core::apply_patch_tool_with_options(fs_opts).arced());
+                config.tools.push(loccle::core::run_commands_tool().arced());
+            }
+            config.tool_policies = job.mode.tool_policies();
 
-            config
-                .tool_policies
-                .insert("apply_patch".into(), ToolPolicy::require_approval());
-            config
-                .tool_policies
-                .insert("run_commands".into(), ToolPolicy::require_approval());
+            // Capture exact pre-edit diffs right before apply_patch runs (works in AUTO, VIBE, and SAFE modes).
+            let hook_diffs = Arc::clone(&pending_diffs);
+            let hook_root = root.clone();
+            config.hooks = Some(AgentRuntimeHooks::new().on_before_tool(move |ctx| {
+                let hook_diffs = Arc::clone(&hook_diffs);
+                let hook_root = hook_root.clone();
+                async move {
+                    if ctx.tool.name() == "apply_patch" {
+                        let diffs = coding::preview_apply_patch(&ctx.input, &hook_root);
+                        hook_diffs
+                            .lock()
+                            .unwrap()
+                            .insert(ctx.tool_call.tool_call_id.clone(), diffs);
+                    }
+                    None
+                }
+            }));
 
             if job.checkpoints
                 && coding::is_git_repo(&root)
@@ -409,17 +424,19 @@ fn run(
         AgentEvent::AssistantTextDelta { text, .. } => {
             let _ = tx.try_send(Update::Text(text.clone()));
         }
-        AgentEvent::ToolStarted { tool_call, .. } if coding_mode => {
+        AgentEvent::ToolStarted { tool_call, .. } => {
             let stage = match tool_call.tool_name.as_str() {
-                "read_files" => Some("Reading project files…"),
-                "search_codebase" => Some("Searching codebase…"),
-                "apply_patch" => Some("Applying patch…"),
-                "run_commands" => Some("Running command…"),
-                _ => None,
+                "read_files" => "Reading project files…",
+                "search_codebase" => "Searching codebase…",
+                "apply_patch" => "Applying patch…",
+                "run_commands" => "Running command…",
+                "edit_image" => "Editing image…",
+                "edit_office" => "Updating document…",
+                "render_motion" => "Rendering motion clip…",
+                "create_presentation" => "Generating PowerPoint deck…",
+                _ => "Running tool…",
             };
-            if let Some(stage) = stage {
-                let _ = tx.try_send(Update::Progress(stage));
-            }
+            let _ = tx.try_send(Update::Progress(stage));
         }
         AgentEvent::ToolFinished {
             tool_call, message, ..
@@ -463,6 +480,7 @@ fn run(
                 }
                 _ => {}
             }
+            let _ = tx.try_send(Update::Progress("Thinking…"));
         }
         _ => {}
     });
@@ -585,7 +603,7 @@ mod tests {
                 request.respond(allowed);
                 let messages = loop {
                     match updates.recv_blocking().unwrap() {
-                        Update::Text(_) => {}
+                        Update::Text(_) | Update::Progress(_) => {}
                         Update::Done(messages) => break messages,
                         other => panic!("Unexpected tool result: {other:?}"),
                     }
@@ -602,7 +620,13 @@ mod tests {
                 assert!(!output.contains("other project data"));
             } else {
                 stop.send(()).unwrap();
-                assert!(matches!(updates.recv_blocking().unwrap(), Update::Stopped));
+                loop {
+                    match updates.recv_blocking().unwrap() {
+                        Update::Progress(_) => {}
+                        Update::Stopped => break,
+                        other => panic!("Expected Stopped, got {other:?}"),
+                    }
+                }
                 drop(request);
             }
         }
@@ -676,8 +700,12 @@ mod tests {
             }),
         )
         .unwrap();
-        let Update::Image(image) = updates.recv_blocking().unwrap() else {
-            panic!("Expected a validated image");
+        let image = loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) => {}
+                Update::Image(image) => break image,
+                other => panic!("Expected a validated image, got {other:?}"),
+            }
         };
         let output = image.keep();
         assert_eq!((output.width, output.height), (1080, 1080));
@@ -949,6 +977,7 @@ mod tests {
             "Update app.txt".into(),
             RunTools::Coding(coding::Job {
                 root: project.clone(),
+                mode: CodingMode::Safe,
                 checkpoints: false,
             }),
         )
@@ -994,6 +1023,7 @@ mod tests {
             "Update app.txt and verify".into(),
             RunTools::Coding(coding::Job {
                 root: project.clone(),
+                mode: CodingMode::Safe,
                 checkpoints: true,
             }),
         )
@@ -1069,6 +1099,7 @@ mod tests {
             "Edit outside file".into(),
             RunTools::Coding(coding::Job {
                 root: project.clone(),
+                mode: CodingMode::Safe,
                 checkpoints: false,
             }),
         )
@@ -1133,6 +1164,124 @@ mod tests {
                 Update::Text(_) => {}
                 Update::Done(_) => break,
                 other => panic!("Unexpected chat coding update: {other:?}"),
+            }
+        }
+        // 5. AUTO (default) runs patch and command without prompting, VIBE auto-patches and asks shell, PLAN is read-only
+        assert_eq!(CodingMode::default(), CodingMode::Auto);
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(CodingWorkflowModel {
+                    patch_target: "app.txt".into(),
+                    run_check: true,
+                })),
+                ..Default::default()
+            },
+            "Update app.txt autonomously".into(),
+            RunTools::Coding(coding::Job {
+                root: project.clone(),
+                mode: CodingMode::Auto,
+                checkpoints: false,
+            }),
+        )
+        .unwrap();
+        let mut auto_diffs = Vec::new();
+        let mut auto_runs = Vec::new();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Approval(a) => {
+                    panic!("AUTO mode should not prompt for {}", a.request.tool_name)
+                }
+                Update::Coding(CodingActivity::PatchApplied { diffs }) => auto_diffs = diffs,
+                Update::Coding(CodingActivity::CommandRuns(runs)) => auto_runs = runs,
+                Update::Progress(_) | Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected AUTO update: {other:?}"),
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("app.txt")).unwrap(),
+            "new value\n"
+        );
+        assert_eq!(auto_diffs.len(), 1);
+        assert!(auto_diffs[0].unified_diff.contains("+new value"));
+        assert_eq!(auto_runs.len(), 1);
+        assert!(auto_runs[0].success);
+
+        // Reset app.txt and verify VIBE auto-patches but asks before run_commands
+        std::fs::write(project.join("app.txt"), "old value\n").unwrap();
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(CodingWorkflowModel {
+                    patch_target: "app.txt".into(),
+                    run_check: true,
+                })),
+                ..Default::default()
+            },
+            "Update in VIBE mode".into(),
+            RunTools::Coding(coding::Job {
+                root: project.clone(),
+                mode: CodingMode::Vibe,
+                checkpoints: false,
+            }),
+        )
+        .unwrap();
+        let mut vibe_asked_shell = false;
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Approval(approval) => {
+                    assert_eq!(approval.request.tool_name, "run_commands");
+                    vibe_asked_shell = true;
+                    approval.respond(true);
+                }
+                Update::Coding(_) | Update::Progress(_) | Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected VIBE update: {other:?}"),
+            }
+        }
+        assert!(vibe_asked_shell);
+
+        // PLAN mode exposes only read/search tools (no apply_patch or run_commands)
+        struct AssertPlanToolsModel;
+        impl AgentModel for AssertPlanToolsModel {
+            fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+                let names: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
+                assert!(names.contains(&"read_files"));
+                assert!(names.contains(&"search_codebase"));
+                assert!(!names.contains(&"apply_patch"));
+                assert!(!names.contains(&"run_commands"));
+                stream::iter([
+                    AgentModelEvent::TextDelta {
+                        text: "Plan ready.".into(),
+                    },
+                    AgentModelEvent::Finish {
+                        reason: AgentModelFinishReason::Stop,
+                        request_id: None,
+                        error: None,
+                        error_class: None,
+                        error_retryable: None,
+                    },
+                ])
+                .boxed()
+            }
+        }
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(AssertPlanToolsModel)),
+                ..Default::default()
+            },
+            "Plan the refactor".into(),
+            RunTools::Coding(coding::Job {
+                root: project,
+                mode: CodingMode::Plan,
+                checkpoints: false,
+            }),
+        )
+        .unwrap();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) | Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected PLAN update: {other:?}"),
             }
         }
     }
