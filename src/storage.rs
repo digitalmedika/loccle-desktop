@@ -11,6 +11,12 @@ pub struct Storage {
     _lock: File,
 }
 
+impl Drop for Storage {
+    fn drop(&mut self) {
+        let _ = self._lock.unlock();
+    }
+}
+
 impl Storage {
     pub fn open() -> io::Result<Self> {
         let data_home = std::env::var_os("XDG_DATA_HOME")

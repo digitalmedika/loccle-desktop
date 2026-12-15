@@ -148,6 +148,29 @@ chat model with tool calling.
    the conversation. Choose **Save as…** to export a copy (requiring a new file
    name, inside the registered folder for projects).
 
+## Coding
+
+Choose **Coding** to inspect a registered Project folder, review unified diffs
+before writing, and run approved verification commands.
+
+- In standalone **Chat**, Coding discusses code and provides examples without
+  filesystem or shell access.
+- In a **Project**, Coding registers workspace-scoped SDK tools (`read_files`,
+  `search_codebase`, `apply_patch`, and `run_commands`). File reads and edits
+  enforce `PathScope::WorkspaceOnly`.
+- **Patches and shell commands always require approval.** Patch approvals show
+  per-file unified diffs (`+added -removed`) and warn if a path targets outside
+  the project root. Rejecting a patch leaves workspace files unchanged.
+  Command approvals preview the exact commands and working directory, noting
+  that the working directory is not an OS sandbox.
+- Optionally enable **Auto-read** per chat to let `read_files` and
+  `search_codebase` run without prompting, while keeping patch and command
+  approvals mandatory.
+- In Git repositories with an existing commit, optionally enable **Git
+  checkpoints** to capture a private pre-turn snapshot (without touching
+  `git stash list`) and restore the workspace to that checkpoint from the turn
+  card if `HEAD` has not moved.
+
 ## Verify
 
 ```sh

@@ -1,4 +1,5 @@
 mod artifacts;
+mod coding;
 mod media;
 mod motion;
 mod office;

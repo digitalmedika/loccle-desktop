@@ -1,3 +1,4 @@
+mod coding;
 mod images;
 mod motion;
 mod office;
@@ -64,6 +65,8 @@ struct Turn {
     office_skill: Option<Skill>,
     #[serde(default)]
     documents: Vec<crate::office::Output>,
+    #[serde(default)]
+    coding_events: Vec<crate::coding::CodingActivity>,
     #[serde(skip)]
     streaming: String,
 }
@@ -143,6 +146,10 @@ struct Chat {
     attachment: Option<ImageFile>,
     #[serde(default)]
     motion_images: Vec<ImageFile>,
+    #[serde(default)]
+    coding_checkpoints: bool,
+    #[serde(skip)]
+    coding_auto_read: bool,
     #[serde(skip)]
     artifact_notice: Option<String>,
     #[serde(skip)]
@@ -237,6 +244,8 @@ pub struct Desktop {
     exporting: bool,
     preview: Option<uuid::Uuid>,
     playing_motion: Option<uuid::Uuid>,
+    expanded_diff: Option<(usize, usize)>,
+    restoring_checkpoint: bool,
     storage: Option<Storage>,
     storage_error: Option<String>,
     draft_save: Option<Task<()>>,
@@ -341,6 +350,8 @@ impl Desktop {
             exporting: false,
             preview: None,
             playing_motion: None,
+            expanded_diff: None,
+            restoring_checkpoint: false,
             storage,
             storage_error,
             draft_save: None,
@@ -431,6 +442,7 @@ impl Desktop {
         self.active = index;
         self.preview = None;
         self.playing_motion = None;
+        self.expanded_diff = None;
         self.settings = None;
         self.error = None;
         let draft = self.chats[index].draft.clone();
@@ -558,7 +570,7 @@ impl Desktop {
         } else {
             None
         };
-        let store = if skill == Skill::General || skill.office() {
+        let store = if matches!(skill, Skill::General | Skill::Coding) || skill.office() {
             None
         } else {
             let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
@@ -568,7 +580,31 @@ impl Desktop {
             };
             Some(store)
         };
-        let (worker, history_len) = if skill == Skill::Motion {
+        let (worker, history_len) = if skill == Skill::Coding {
+            let history: Vec<_> = chat
+                .turns
+                .iter()
+                .filter(|turn| {
+                    matches!(turn.status, TurnStatus::Complete)
+                        && !turn.remote_image
+                        && turn.office_skill.is_none()
+                })
+                .flat_map(Turn::model_history)
+                .collect();
+            let len = history.len();
+            let tools = match chat.project.clone() {
+                Some(root) => RunTools::Coding(crate::coding::Job {
+                    root,
+                    auto_read: chat.coding_auto_read,
+                    checkpoints: chat.coding_checkpoints,
+                }),
+                None => RunTools::CodingChat,
+            };
+            (
+                runtime::start(self.provider.clone(), history, prompt.clone(), tools),
+                len,
+            )
+        } else if skill == Skill::Motion {
             if self.importing == Some(id) {
                 return;
             }
@@ -696,6 +732,7 @@ impl Desktop {
             remote_image,
             office_skill: skill.office().then_some(skill),
             documents: vec![],
+            coding_events: vec![],
             streaming: String::new(),
         });
         chat.scroll.scroll_to_bottom();
@@ -713,12 +750,15 @@ impl Desktop {
                     .recv()
                     .await
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
-                let artifact_ready =
-                    matches!(&event, Update::Image(_) | Update::Office(_) | Update::Motion(_));
+                let artifact_ready = matches!(
+                    &event,
+                    Update::Image(_) | Update::Office(_) | Update::Motion(_) | Update::Coding(_)
+                );
                 let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
                     .update(cx, |this, cx| {
                         let chat = &mut this.chats[id];
+                        let turn_idx = chat.turns.len().saturating_sub(1);
                         let turn = chat.turns.last_mut().unwrap();
                         match event {
                             Update::Text(s) => turn.streaming.push_str(&s),
@@ -749,6 +789,15 @@ impl Desktop {
                                     }
                                     turn.images.push(output.keep());
                                 }
+                            }
+                            Update::Coding(activity) => {
+                                let event_idx = turn.coding_events.len();
+                                if matches!(activity, crate::coding::CodingActivity::PatchApplied { .. })
+                                    && this.active == id
+                                {
+                                    this.expanded_diff = Some((turn_idx, event_idx));
+                                }
+                                turn.coding_events.push(activity);
                             }
                             Update::Motion(output) => {
                                 if this.run.as_ref().is_some_and(|run| run.stop.is_some())
@@ -1008,58 +1057,6 @@ impl Desktop {
                         .on_click(cx.listener(|view, _, window, cx| view.use_environment(window, cx))))))
     }
 
-    fn approval_panel(&self, approval: &Approval, cx: &Context<Self>) -> impl IntoElement {
-        let details = serde_json::to_string_pretty(&approval.request.input).unwrap_or_default();
-        let root = self.chats[self.active]
-            .project
-            .as_deref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        column()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(rgb(ACCENT))
-            .bg(rgb(PALE))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Read project files?"),
-            )
-            .child(div().child(format!("Folder: {root}")))
-            .child(div().child(format!(
-                "The requested contents will be sent to {}.",
-                self.provider.destination()
-            )))
-            .child(
-                div()
-                    .id("tool-arguments")
-                    .max_h(px(135.))
-                    .overflow_y_scroll()
-                    .bg(white())
-                    .rounded_md()
-                    .p_2()
-                    .child(
-                        column().children(details.lines().map(|line| div().child(line.to_owned()))),
-                    ),
-            )
-            .child(
-                row()
-                    .child(
-                        Button::new("allow-tool")
-                            .primary()
-                            .label("Allow once")
-                            .on_click(
-                                cx.listener(|view, _, _, cx| view.respond_to_approval(true, cx)),
-                            ),
-                    )
-                    .child(Button::new("deny-tool").label("Deny").on_click(
-                        cx.listener(|view, _, _, cx| view.respond_to_approval(false, cx)),
-                    )),
-            )
-    }
-
     fn respond_to_approval(&mut self, allowed: bool, cx: &mut Context<Self>) {
         if let Some(run) = self
             .run
@@ -1210,6 +1207,9 @@ impl Desktop {
                     .when(chat.skill == Skill::Motion && !busy, |composer| {
                         composer.child(self.motion_controls(chat, cx))
                     })
+                    .when(chat.skill == Skill::Coding && !busy, |composer| {
+                        composer.child(self.coding_controls(chat, cx))
+                    })
                     .when(chat.skill.office() && !busy, |composer| {
                         composer.child(self.office_controls(chat, cx))
                     })
@@ -1315,6 +1315,10 @@ impl Render for Desktop {
             Skill::GenerateImage => "Describe the image you want to generate.",
             Skill::AiImageEdit => "Attach an image and describe what to change.",
             Skill::Motion => "Attach images and describe your timeline, titles, and transitions.",
+            Skill::Coding if chat.project.is_some() => {
+                "Ask to inspect files, propose a reviewed patch, or run tests."
+            }
+            Skill::Coding => "Discuss code and examples, or open a Project folder to edit files.",
             _ => self.provider.hint(),
         };
         let title = chat
@@ -1355,55 +1359,61 @@ impl Render for Desktop {
                 );
         }
         for (index, turn) in chat.turns.iter().enumerate() {
-            body = body.child(
-                column()
-                    .w_full()
-                    .max_w(px(760.))
-                    .px_6()
-                    .gap_4()
-                    .flex_none()
-                    .text_base()
-                    .child(
-                        div().flex().justify_end().child(
-                            div()
-                                .max_w(relative(0.85))
-                                .bg(rgb(0xf3f3f8))
-                                .rounded_xl()
-                                .px_4()
-                                .py_3()
-                                .child(turn.prompt()),
+            body =
+                body.child(
+                    column()
+                        .w_full()
+                        .max_w(px(760.))
+                        .px_6()
+                        .gap_4()
+                        .flex_none()
+                        .text_base()
+                        .child(
+                            div().flex().justify_end().child(
+                                div()
+                                    .max_w(relative(0.85))
+                                    .bg(rgb(0xf3f3f8))
+                                    .rounded_xl()
+                                    .px_4()
+                                    .py_3()
+                                    .child(turn.prompt()),
+                            ),
+                        )
+                        .child(
+                            row()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(icon("aperture", ACCENT, 20.))
+                                .child("Loccle"),
+                        )
+                        .child(turn.answer())
+                        .when(
+                            turn.office_skill == Some(Skill::Excel)
+                                && matches!(turn.status, TurnStatus::Complete)
+                                && !turn.answer().trim().is_empty(),
+                            |card| card.child(self.report_button(index, cx)),
+                        )
+                        .children(
+                            turn.documents
+                                .iter()
+                                .map(|output| self.document_card(output, cx)),
+                        )
+                        .children(turn.images.iter().map(|image| {
+                            self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
+                        }))
+                        .children(turn.coding_events.iter().enumerate().map(
+                            |(ev_idx, activity)| {
+                                self.coding_activity_card(index, ev_idx, activity, cx)
+                            },
+                        ))
+                        .children(turn.motions.iter().map(|clip| self.motion_card(clip, cx)))
+                        .when_some(
+                            match &turn.status {
+                                TurnStatus::Incomplete(notice) => Some(notice.clone()),
+                                _ => None,
+                            },
+                            |e, n| e.child(div().text_sm().text_color(rgb(MUTED)).child(n)),
                         ),
-                    )
-                    .child(
-                        row()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(icon("aperture", ACCENT, 20.))
-                            .child("Loccle"),
-                    )
-                    .child(turn.answer())
-                    .when(
-                        turn.office_skill == Some(Skill::Excel)
-                            && matches!(turn.status, TurnStatus::Complete)
-                            && !turn.answer().trim().is_empty(),
-                        |card| card.child(self.report_button(index, cx)),
-                    )
-                    .children(
-                        turn.documents
-                            .iter()
-                            .map(|output| self.document_card(output, cx)),
-                    )
-                    .children(turn.images.iter().map(|image| {
-                        self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
-                    }))
-                    .children(turn.motions.iter().map(|clip| self.motion_card(clip, cx)))
-                    .when_some(
-                        match &turn.status {
-                            TurnStatus::Incomplete(notice) => Some(notice.clone()),
-                            _ => None,
-                        },
-                        |e, n| e.child(div().text_sm().text_color(rgb(MUTED)).child(n)),
-                    ),
-            );
+                );
         }
         div()
             .size_full()
@@ -1502,6 +1512,7 @@ mod tests {
                         remote_image: false,
                         office_skill: None,
                         documents: vec![],
+                        coding_events: vec![],
                         streaming: "unsaved partial response".into(),
                     }],
                     ..Default::default()
@@ -1566,6 +1577,7 @@ mod tests {
                     remote_image: false,
                     office_skill: None,
                     documents: vec![],
+                    coding_events: vec![],
                     streaming: String::new(),
                 }],
                 ..Default::default()
@@ -1581,6 +1593,68 @@ mod tests {
         assert_eq!(restored.chats[0].turns[0].motions.len(), 1);
         assert_eq!(restored.chats[0].turns[0].motions[0].id, clip.id);
         assert_eq!(restored.chats[0].turns[0].motions[0].duration_ms, 5000);
+    }
+
+    #[test]
+    fn workspace_restores_coding_skill_and_activity_cards() {
+        use crate::coding::{
+            CheckpointRecord, CodingActivity, CommandOutcome, FileDiffAction, FileDiffPreview,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("repo");
+        let events = vec![
+            CodingActivity::Checkpoint(CheckpointRecord {
+                id: "ckpt1".into(),
+                ref_name: "refs/loccle-desktop/checkpoints/ckpt1".into(),
+                head_commit: "abc1234567890".into(),
+                short_ref: "abc1234".into(),
+                restored: false,
+            }),
+            CodingActivity::PatchApplied {
+                diffs: vec![FileDiffPreview {
+                    path: "src/lib.rs".into(),
+                    action: FileDiffAction::Update,
+                    unified_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                        .into(),
+                    added: 1,
+                    removed: 1,
+                }],
+            },
+            CodingActivity::CommandRuns(vec![CommandOutcome {
+                command: "cargo test".into(),
+                success: true,
+                output: "test result: ok.".into(),
+                error: None,
+            }]),
+        ];
+        let workspace = Workspace {
+            active: 0,
+            chats: vec![Chat {
+                project: Some(project.clone()),
+                skill: crate::skills::Skill::Coding,
+                coding_checkpoints: true,
+                turns: vec![Turn {
+                    messages: vec![loccle::AgentMessage::user("Fix lib.rs and run tests")],
+                    status: TurnStatus::Complete,
+                    attachment: None,
+                    images: Vec::new(),
+                    motions: Vec::new(),
+                    remote_image: false,
+                    office_skill: None,
+                    documents: vec![],
+                    coding_events: events.clone(),
+                    streaming: String::new(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
+        storage.save(&workspace).unwrap();
+        let restored: Workspace = storage.load().unwrap().unwrap();
+        assert_eq!(restored.chats[0].skill, crate::skills::Skill::Coding);
+        assert!(restored.chats[0].coding_checkpoints);
+        assert_eq!(restored.chats[0].turns[0].coding_events, events);
     }
 
     #[test]
@@ -1715,6 +1789,7 @@ mod tests {
                             remote_image: false,
                             office_skill: None,
                             documents: vec![],
+                            coding_events: vec![],
                             streaming: String::new(),
                         });
                         view.save(cx);
@@ -1784,8 +1859,50 @@ mod tests {
                             remote_image: false,
                             office_skill: None,
                             documents: vec![],
+                            coding_events: vec![],
                             streaming: String::new(),
                         });
+                        view.save(cx);
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    desktop.update(cx, |view, cx| {
+                        let chat = &mut view.chats[view.active];
+                        chat.skill = crate::skills::Skill::Coding;
+                        let turn_idx = chat.turns.len();
+                        chat.turns.push(Turn {
+                            messages: vec![loccle::AgentMessage::user("Patch and verify")],
+                            status: TurnStatus::Complete,
+                            attachment: None,
+                            images: Vec::new(),
+                            motions: Vec::new(),
+                            remote_image: false,
+                            office_skill: None,
+                            documents: vec![],
+                            coding_events: vec![
+                                crate::coding::CodingActivity::PatchApplied {
+                                    diffs: vec![crate::coding::FileDiffPreview {
+                                        path: "src/lib.rs".into(),
+                                        action: crate::coding::FileDiffAction::Update,
+                                        unified_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                                        added: 1,
+                                        removed: 1,
+                                    }],
+                                },
+                                crate::coding::CodingActivity::CommandRuns(vec![
+                                    crate::coding::CommandOutcome {
+                                        command: "cargo test".into(),
+                                        success: true,
+                                        output: "test result: ok. 1 passed".into(),
+                                        error: None,
+                                    },
+                                ]),
+                            ],
+                            streaming: String::new(),
+                        });
+                        view.expanded_diff = Some((turn_idx, 0));
                         view.save(cx);
                         cx.notify();
                     });

@@ -1,6 +1,12 @@
 use crate::artifacts::{Edit, ImageJob, PendingImage};
+use crate::coding::{self, ApprovalPreview, CodingActivity, FileDiffPreview};
 use crate::{media::MediaJob, provider::Provider};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_channel::Receiver;
 use futures::{
@@ -58,6 +64,7 @@ pub enum Update {
     Image(PendingImage),
     Motion(crate::motion::PendingMotion),
     Office(crate::office::Pending),
+    Coding(CodingActivity),
     MediaDone(PendingImage),
     Progress(&'static str),
     Stopped,
@@ -66,7 +73,9 @@ pub enum Update {
 
 #[derive(Debug)]
 pub struct Approval {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub request: ToolApprovalRequest,
+    pub preview: ApprovalPreview,
     reply: oneshot::Sender<ToolApprovalResult>,
 }
 
@@ -86,6 +95,8 @@ pub enum RunTools {
     #[default]
     None,
     Project(PathBuf),
+    CodingChat,
+    Coding(coding::Job),
     Image(ImageJob),
     Motion(crate::motion::Job),
     Office(crate::office::Job),
@@ -153,7 +164,7 @@ pub fn start(
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
     let tools = match tools {
-        RunTools::Office(_) | RunTools::Image(_) | RunTools::Motion(_)
+        RunTools::Office(_) | RunTools::Image(_) | RunTools::Motion(_) | RunTools::Coding(_)
             if provider.profile().is_none() =>
         {
             return Err(std::io::Error::other(
@@ -228,14 +239,29 @@ fn run(
         .build()
         .map_err(|e| e.to_string())?;
     let stop_approval = CancellationToken::new();
+    let pending_diffs: Arc<Mutex<HashMap<String, Vec<FileDiffPreview>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let rejected_calls: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut coding_mode = false;
     match tools {
         RunTools::None => {}
+        RunTools::CodingChat => {
+            config.system_prompt = Some(crate::skills::coding_instructions()?);
+        }
         RunTools::Image(job) => configure_image(&mut config, job, tx.clone())?,
         RunTools::Motion(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Office(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Project(root) => {
-            config.cwd = Some(root);
-            config.tools.push(loccle::core::read_files_tool().arced());
+            let root = root
+                .canonicalize()
+                .map_err(|e| format!("Cannot access project folder: {e}"))?;
+            config.cwd = Some(root.clone());
+            config.tools.push(
+                loccle::core::read_files_tool_with_options(
+                    loccle::core::FsToolOptions::workspace_only(),
+                )
+                .arced(),
+            );
             config
                 .tool_policies
                 .insert("read_files".into(), ToolPolicy::require_approval());
@@ -244,10 +270,17 @@ fn run(
             config.request_tool_approval = Some(loccle::approval_handler(move |request| {
                 let events = events.clone();
                 let stop = stop.clone();
+                let root = root.clone();
                 async move {
+                    let preview =
+                        coding::preview_approval(&request.tool_name, &request.input, &root);
                     let (reply, decision) = oneshot::channel();
                     if events
-                        .try_send(Update::Approval(Approval { request, reply }))
+                        .try_send(Update::Approval(Approval {
+                            request,
+                            preview,
+                            reply,
+                        }))
                         .is_err()
                     {
                         return ToolApprovalResult::reject("Approval dialog is unavailable.");
@@ -260,12 +293,179 @@ fn run(
                 }
             }));
         }
+        RunTools::Coding(job) => {
+            coding_mode = true;
+            let root = job
+                .root
+                .canonicalize()
+                .map_err(|e| format!("Cannot access project folder: {e}"))?;
+            if !root.is_dir() {
+                return Err("Project folder unavailable.".into());
+            }
+            config.cwd = Some(root.clone());
+            config.system_prompt = Some(format!(
+                "{}\n\n{}",
+                crate::skills::coding_instructions()?,
+                coding::workspace_context(&root)
+            ));
+            config.max_iterations = Some(16);
+            let fs_opts = loccle::core::FsToolOptions::workspace_only();
+            config
+                .tools
+                .push(loccle::core::read_files_tool_with_options(fs_opts.clone()).arced());
+            config
+                .tools
+                .push(loccle::core::search_codebase_tool().arced());
+            config
+                .tools
+                .push(loccle::core::apply_patch_tool_with_options(fs_opts).arced());
+            config.tools.push(loccle::core::run_commands_tool().arced());
+
+            if !job.auto_read {
+                config
+                    .tool_policies
+                    .insert("read_files".into(), ToolPolicy::require_approval());
+                config
+                    .tool_policies
+                    .insert("search_codebase".into(), ToolPolicy::require_approval());
+            }
+            config
+                .tool_policies
+                .insert("apply_patch".into(), ToolPolicy::require_approval());
+            config
+                .tool_policies
+                .insert("run_commands".into(), ToolPolicy::require_approval());
+
+            if job.checkpoints
+                && coding::is_git_repo(&root)
+                && let Ok(record) = coding::create_checkpoint(&root)
+            {
+                let _ = tx.try_send(Update::Coding(CodingActivity::Checkpoint(record)));
+            }
+
+            let events = tx.clone();
+            let stop = stop_approval.clone();
+            let diffs_map = Arc::clone(&pending_diffs);
+            let rejected_set = Arc::clone(&rejected_calls);
+            config.request_tool_approval = Some(loccle::approval_handler(move |request| {
+                let events = events.clone();
+                let stop = stop.clone();
+                let root = root.clone();
+                let diffs_map = Arc::clone(&diffs_map);
+                let rejected_set = Arc::clone(&rejected_set);
+                async move {
+                    let call_id = request.tool_call_id.clone();
+                    let tool_name = request.tool_name.clone();
+                    let preview = coding::preview_approval(&tool_name, &request.input, &root);
+                    let saved_diffs = match &preview {
+                        ApprovalPreview::ApplyPatch { diffs, .. } => Some(diffs.clone()),
+                        _ => None,
+                    };
+                    let patch_paths = (tool_name == "apply_patch")
+                        .then(|| coding::extract_patch_paths(&request.input));
+                    let cmd_list = (tool_name == "run_commands")
+                        .then(|| coding::extract_run_commands(&request.input));
+
+                    let (reply, decision) = oneshot::channel();
+                    if events
+                        .try_send(Update::Approval(Approval {
+                            request,
+                            preview,
+                            reply,
+                        }))
+                        .is_err()
+                    {
+                        return ToolApprovalResult::reject("Approval dialog is unavailable.");
+                    }
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => ToolApprovalResult::reject("Run stopped."),
+                        answer = decision => answer.unwrap_or_else(|_| ToolApprovalResult::reject("Approval dismissed.")),
+                    };
+                    if result.approved {
+                        if let Some(diffs) = saved_diffs {
+                            diffs_map.lock().unwrap().insert(call_id, diffs);
+                        }
+                    } else if !stop.is_cancelled() {
+                        rejected_set.lock().unwrap().insert(call_id);
+                        if let Some(paths) = patch_paths {
+                            let _ = events
+                                .try_send(Update::Coding(CodingActivity::PatchRejected { paths }));
+                        } else if let Some(commands) = cmd_list {
+                            let _ =
+                                events.try_send(Update::Coding(CodingActivity::CommandRejected {
+                                    commands,
+                                }));
+                        }
+                    }
+                    result
+                }
+            }));
+        }
     }
     let mut agent = Agent::new(config).map_err(|_| "Check provider configuration".to_string())?;
-    agent.subscribe(move |event| {
-        if let AgentEvent::AssistantTextDelta { text, .. } = event {
+    let sub_diffs = Arc::clone(&pending_diffs);
+    let sub_rejected = Arc::clone(&rejected_calls);
+    agent.subscribe(move |event| match event {
+        AgentEvent::AssistantTextDelta { text, .. } => {
             let _ = tx.try_send(Update::Text(text.clone()));
         }
+        AgentEvent::ToolStarted { tool_call, .. } if coding_mode => {
+            let stage = match tool_call.tool_name.as_str() {
+                "read_files" => Some("Reading project files…"),
+                "search_codebase" => Some("Searching codebase…"),
+                "apply_patch" => Some("Applying patch…"),
+                "run_commands" => Some("Running command…"),
+                _ => None,
+            };
+            if let Some(stage) = stage {
+                let _ = tx.try_send(Update::Progress(stage));
+            }
+        }
+        AgentEvent::ToolFinished {
+            tool_call, message, ..
+        } if coding_mode => {
+            if sub_rejected.lock().unwrap().remove(&tool_call.tool_call_id) {
+                return;
+            }
+            let output = message.tool_results().next().map(|r| &r.output);
+            match tool_call.tool_name.as_str() {
+                "apply_patch" => {
+                    let diffs = sub_diffs
+                        .lock()
+                        .unwrap()
+                        .remove(&tool_call.tool_call_id)
+                        .unwrap_or_default();
+                    let outcome = output.map_or_else(
+                        || Err("Patch produced no result.".to_owned()),
+                        coding::parse_patch_outcome,
+                    );
+                    match outcome {
+                        Ok(()) => {
+                            let _ =
+                                tx.try_send(Update::Coding(CodingActivity::PatchApplied { diffs }));
+                        }
+                        Err(error) => {
+                            let paths = coding::extract_patch_paths(&tool_call.input);
+                            let _ = tx.try_send(Update::Coding(CodingActivity::PatchFailed {
+                                paths,
+                                error,
+                            }));
+                        }
+                    }
+                }
+                "run_commands" => {
+                    if let Some(output) = output {
+                        let runs = coding::parse_command_outcomes(output);
+                        if !runs.is_empty() {
+                            let _ = tx.try_send(Update::Coding(CodingActivity::CommandRuns(runs)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     });
     let abort = agent.abort_handle();
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -639,6 +839,305 @@ mod tests {
         }
         if stop_store.0.exists() {
             assert_eq!(std::fs::read_dir(&stop_store.0).unwrap().count(), 0);
+        }
+    }
+
+    struct CodingWorkflowModel {
+        patch_target: String,
+        run_check: bool,
+    }
+
+    impl AgentModel for CodingWorkflowModel {
+        fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+            let tool_turns = request
+                .messages
+                .iter()
+                .filter(|m| m.role == loccle::AgentMessageRole::Tool)
+                .count();
+            let (event, reason) = match tool_turns {
+                0 => {
+                    let patch = format!(
+                        "*** Begin Patch\n*** Update File: {}\n@@\n-old value\n+new value\n*** End Patch",
+                        self.patch_target
+                    );
+                    (
+                        AgentModelEvent::ToolCallDelta {
+                            index: Some(0),
+                            tool_call_id: Some("patch-1".into()),
+                            tool_name: Some("apply_patch".into()),
+                            input_text: None,
+                            input: Some(serde_json::json!({ "input": patch })),
+                            metadata: None,
+                        },
+                        AgentModelFinishReason::ToolCalls,
+                    )
+                }
+                1 if self.run_check => (
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(0),
+                        tool_call_id: Some("cmd-1".into()),
+                        tool_name: Some("run_commands".into()),
+                        input_text: None,
+                        input: Some(serde_json::json!({
+                            "commands": ["grep -q 'new value' app.txt && echo 'TESTS PASSED'"]
+                        })),
+                        metadata: None,
+                    },
+                    AgentModelFinishReason::ToolCalls,
+                ),
+                _ => (
+                    AgentModelEvent::TextDelta {
+                        text: "Workflow complete.".into(),
+                    },
+                    AgentModelFinishReason::Stop,
+                ),
+            };
+            stream::iter([
+                event,
+                AgentModelEvent::Finish {
+                    reason,
+                    request_id: None,
+                    error: None,
+                    error_class: None,
+                    error_retryable: None,
+                },
+            ])
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn coding_reject_keeps_files_approve_applies_patch_runs_tests_and_restores_checkpoint() {
+        use std::process::{Command, Stdio};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("repo");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("app.txt"), "old value\n").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "old value\n").unwrap();
+
+        // Initialize Git repo for optional checkpoint testing
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&project)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@loccle.local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@loccle.local")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // 1. Rejecting a patch leaves files unchanged
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(CodingWorkflowModel {
+                    patch_target: "app.txt".into(),
+                    run_check: false,
+                })),
+                ..Default::default()
+            },
+            "Update app.txt".into(),
+            RunTools::Coding(coding::Job {
+                root: project.clone(),
+                auto_read: true,
+                checkpoints: false,
+            }),
+        )
+        .unwrap();
+        let mut saw_rejected = false;
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Approval(approval) => {
+                    assert_eq!(approval.request.tool_name, "apply_patch");
+                    assert!(matches!(
+                        approval.preview,
+                        ApprovalPreview::ApplyPatch {
+                            outside_cwd: false,
+                            ..
+                        }
+                    ));
+                    approval.respond(false);
+                }
+                Update::Coding(CodingActivity::PatchRejected { paths }) => {
+                    assert_eq!(paths, vec!["app.txt"]);
+                    saw_rejected = true;
+                }
+                Update::Progress(_) | Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected coding reject update: {other:?}"),
+            }
+        }
+        assert!(saw_rejected);
+        assert_eq!(
+            std::fs::read_to_string(project.join("app.txt")).unwrap(),
+            "old value\n"
+        );
+
+        // 2. Approving patch + command applies reviewed changes, captures checkpoint, and shows test results
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(CodingWorkflowModel {
+                    patch_target: "app.txt".into(),
+                    run_check: true,
+                })),
+                ..Default::default()
+            },
+            "Update app.txt and verify".into(),
+            RunTools::Coding(coding::Job {
+                root: project.clone(),
+                auto_read: true,
+                checkpoints: true,
+            }),
+        )
+        .unwrap();
+        let mut checkpoint = None;
+        let mut applied_diffs = Vec::new();
+        let mut cmd_outcomes = Vec::new();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Coding(CodingActivity::Checkpoint(ckpt)) => checkpoint = Some(ckpt),
+                Update::Approval(approval) => {
+                    match approval.request.tool_name.as_str() {
+                        "apply_patch" => {
+                            let ApprovalPreview::ApplyPatch {
+                                diffs, outside_cwd, ..
+                            } = &approval.preview
+                            else {
+                                panic!("Expected ApplyPatch preview");
+                            };
+                            assert!(!outside_cwd);
+                            assert_eq!(diffs.len(), 1);
+                            assert!(diffs[0].unified_diff.contains("+new value"));
+                        }
+                        "run_commands" => {
+                            let ApprovalPreview::RunCommands { commands } = &approval.preview
+                            else {
+                                panic!("Expected RunCommands preview");
+                            };
+                            assert_eq!(commands.len(), 1);
+                        }
+                        other => panic!("Unexpected approval tool: {other}"),
+                    }
+                    approval.respond(true);
+                }
+                Update::Coding(CodingActivity::PatchApplied { diffs }) => {
+                    applied_diffs = diffs;
+                }
+                Update::Coding(CodingActivity::CommandRuns(runs)) => {
+                    cmd_outcomes = runs;
+                }
+                Update::Progress(_) | Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected coding approve update: {other:?}"),
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("app.txt")).unwrap(),
+            "new value\n"
+        );
+        assert_eq!(applied_diffs.len(), 1);
+        assert_eq!((applied_diffs[0].added, applied_diffs[0].removed), (1, 1));
+        assert_eq!(cmd_outcomes.len(), 1);
+        assert!(cmd_outcomes[0].success);
+        assert!(cmd_outcomes[0].output.contains("TESTS PASSED"));
+
+        // Restoring the checkpoint rewinds the workspace back to pre-turn state
+        let ckpt = checkpoint.expect("Expected Git checkpoint");
+        coding::restore_checkpoint(&project, &ckpt).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project.join("app.txt")).unwrap(),
+            "old value\n"
+        );
+
+        // 3. Patch targeting outside workspace is flagged and blocked by PathScope::WorkspaceOnly
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(CodingWorkflowModel {
+                    patch_target: "../outside.txt".into(),
+                    run_check: false,
+                })),
+                ..Default::default()
+            },
+            "Edit outside file".into(),
+            RunTools::Coding(coding::Job {
+                root: project.clone(),
+                auto_read: true,
+                checkpoints: false,
+            }),
+        )
+        .unwrap();
+        let mut saw_failed = false;
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Approval(approval) => {
+                    assert!(matches!(
+                        approval.preview,
+                        ApprovalPreview::ApplyPatch {
+                            outside_cwd: true,
+                            ..
+                        }
+                    ));
+                    approval.respond(true);
+                }
+                Update::Coding(CodingActivity::PatchFailed { .. }) => saw_failed = true,
+                Update::Progress(_) | Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected outside-cwd update: {other:?}"),
+            }
+        }
+        assert!(saw_failed);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("outside.txt")).unwrap(),
+            "old value\n"
+        );
+
+        // 4. Standalone Chat coding mode registers zero tools
+        struct AssertNoToolsModel;
+        impl AgentModel for AssertNoToolsModel {
+            fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+                assert!(request.tools.is_empty());
+                assert!(request.system_prompt.unwrap().contains("standalone Chat"));
+                stream::iter([
+                    AgentModelEvent::TextDelta {
+                        text: "Example code".into(),
+                    },
+                    AgentModelEvent::Finish {
+                        reason: AgentModelFinishReason::Stop,
+                        request_id: None,
+                        error: None,
+                        error_class: None,
+                        error_retryable: None,
+                    },
+                ])
+                .boxed()
+            }
+        }
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(AssertNoToolsModel)),
+                ..Default::default()
+            },
+            "Explain ownership".into(),
+            RunTools::CodingChat,
+        )
+        .unwrap();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected chat coding update: {other:?}"),
+            }
         }
     }
 

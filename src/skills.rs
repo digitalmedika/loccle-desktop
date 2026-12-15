@@ -10,10 +10,11 @@ pub enum Skill {
     Motion,
     Excel,
     Word,
+    Coding,
 }
 
 impl Skill {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::EditImage,
         Self::GenerateImage,
@@ -21,6 +22,7 @@ impl Skill {
         Self::Motion,
         Self::Excel,
         Self::Word,
+        Self::Coding,
     ];
 
     pub fn office(self) -> bool {
@@ -44,6 +46,7 @@ impl Skill {
             Self::Motion => "Motion",
             Self::Excel => "Excel",
             Self::Word => "Word",
+            Self::Coding => "Coding",
         }
     }
 }
@@ -58,5 +61,10 @@ pub fn image_instructions() -> Result<String, String> {
 
 pub fn motion_instructions() -> Result<String, String> {
     loccle::core::parse_agent_skill_markdown(include_str!("../skills/motion/SKILL.md"), "motion")
+        .map(|skill| skill.instructions)
+}
+
+pub fn coding_instructions() -> Result<String, String> {
+    loccle::core::parse_agent_skill_markdown(include_str!("../skills/coding/SKILL.md"), "coding")
         .map(|skill| skill.instructions)
 }
