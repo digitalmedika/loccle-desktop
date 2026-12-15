@@ -21,12 +21,19 @@ use openh264::{
     },
     formats::{RgbaSliceU8, YUVBuffer},
 };
+use resvg::{
+    tiny_skia::{
+        Color as SkiaColor, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke,
+        Transform,
+    },
+    usvg,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     BoxError, CameraMotion, CounterSpec, ImageFit, MAX_OUTPUT_BYTES, MotionClip, MotionSpec,
-    PendingMotion, Scene, Store, TextAnimation, TextOverlay, TextPosition, ThemePalette,
-    Transition, ValidatedSpec, VideoFormat, parse_color,
+    PendingMotion, Scene, ShapeKind, ShapeLayer, ShapeLoop, ShapeSpec, Store, TextAnimation,
+    TextOverlay, TextPosition, ThemePalette, Transition, ValidatedSpec, VideoFormat, parse_color,
 };
 use crate::artifacts::{ImageFile, ImageStore};
 
@@ -49,7 +56,27 @@ struct PreparedScene {
     base_frame: Vec<u8>,
     overscan: Option<RgbaImage>,
     ambient_orbs: Vec<AmbientOrb>,
+    shapes: Vec<PreparedShape>,
     text: Option<PreparedSceneText>,
+}
+
+struct PreparedShape {
+    kind: ShapeKind,
+    layer: ShapeLayer,
+    sprite: RgbaImage,
+    glow: Option<RgbaImage>,
+    from_x_px: f32,
+    to_x_px: f32,
+    from_y_px: f32,
+    to_y_px: f32,
+    from_scale: f32,
+    to_scale: f32,
+    from_rotation_rad: f32,
+    to_rotation_rad: f32,
+    base_opacity: f32,
+    delay_ms: u32,
+    loop_motion: ShapeLoop,
+    phase: f32,
 }
 
 struct AmbientOrb {
@@ -756,6 +783,7 @@ fn prepare_scenes(
             }
         };
 
+        let shapes = prepare_shapes(&scene.shapes, hero_color, width, height, idx)?;
         let text = render_scene_text(
             scene,
             palette,
@@ -796,6 +824,7 @@ fn prepare_scenes(
             base_frame: base_image.into_raw(),
             overscan,
             ambient_orbs,
+            shapes,
             text,
         });
     }
@@ -2227,223 +2256,257 @@ fn render_scene_into(
         }
     }
 
-    let Some(text) = &scene.text else {
-        return;
-    };
-
     let duration = scene.duration_ms.max(1);
-    // Exits are deliberately faster than entrances (~200ms).
     let exit_ms = 210.min(duration / 5);
-    let text_camera_scale = if scene.overscan.is_none() {
-        match scene.motion {
-            CameraMotion::ZoomIn => 1.0 + 0.05 * eased_progress,
-            CameraMotion::ZoomOut => 1.05 - 0.05 * eased_progress,
-            CameraMotion::None => 1.0,
-        }
-    } else {
-        1.0
-    };
 
-    // Subtle idle breathing for scenes on screen longer than 2 seconds.
-    let idle_float_dy = if duration > 2000 && text.animation != TextAnimation::None {
-        (((local_ms as f32) / 1000.0) * 1.9).sin() * ((height as f32) * 0.004)
-    } else {
-        0.0
-    };
-
-    if let Some(backdrop) = &text.backdrop {
-        let enter_ms = 340.min(duration / 3);
-        let opacity = entrance_exit_opacity(local_ms, duration, enter_ms, exit_ms);
-        let p = spring_eval(local_ms as f32 / 1000.0, SpringPreset::Smooth);
-        let dy = match text.animation {
-            TextAnimation::SlideUp | TextAnimation::WordReveal => {
-                ((1.0 - p) * ((height as f32) * 0.032)).round() as i32
-            }
-            _ => 0,
-        };
-        blit_layer_offset(dst, width, height, backdrop, 0, dy, opacity);
-    }
-
-    // 1) Kicker badge enters first (t = 0) with snappy spring (opacity + rise + scale).
-    let title_delay_ms = if text.kicker.is_some() && text.animation != TextAnimation::None {
-        110.min(duration / 8)
-    } else {
-        0
-    };
-    if let Some(kicker) = &text.kicker {
-        let exit_alpha = exit_opacity(local_ms, duration, exit_ms);
-        let p = spring_eval(local_ms as f32 / 1000.0, SpringPreset::Snappy);
-        let enter_alpha = p.clamp(0.0, 1.0);
-        let dy = ((1.0 - p) * ((height as f32) * 0.032) + idle_float_dy * 0.6).round() as i32
-            + exit_lift_px(exit_alpha, height, text.animation);
-        let scale = (0.90 + 0.10 * p) * text_camera_scale;
-        blit_layer_scaled(dst, width, height, kicker, 0, dy, scale, enter_alpha * exit_alpha);
-    }
-
-    // 2) Hero Title (with hero-word highlight pill + glow).
-    let title_enter_ms = match text.animation {
-        TextAnimation::Typewriter => 1100.min((duration * 48) / 100).max(260.min(duration)),
-        TextAnimation::WordReveal => 880.min((duration * 44) / 100).max(260.min(duration)),
-        TextAnimation::None => 0,
-        _ => 560.min((duration * 36) / 100),
-    };
-    if let Some(title) = &text.title
-        && local_ms >= title_delay_ms
-    {
-        let t_elapsed = local_ms - title_delay_ms;
-        let t_span = duration.saturating_sub(title_delay_ms).max(1);
-        render_animated_text_block(
-            dst,
+    if !scene.shapes.is_empty() {
+        render_shapes(
+            &scene.shapes,
+            ShapeLayer::BehindText,
+            local_ms,
+            global_time_ms,
+            duration,
+            exit_ms,
             width,
             height,
-            title,
-            &text.highlight_pills,
-            text.animation,
-            text.hero_color,
-            t_elapsed,
-            t_span,
-            title_enter_ms,
-            exit_ms,
-            text_camera_scale,
+            dst,
         );
     }
 
-    // 3) Animated hero accent divider bar (staggered right after title).
-    if let Some(bar) = &text.accent_bar {
-        let bar_delay = title_delay_ms.saturating_add(160).min(duration / 4);
-        if local_ms >= bar_delay {
-            let elapsed = local_ms - bar_delay;
-            let bar_span = duration.saturating_sub(bar_delay);
-            let p = spring_eval(elapsed as f32 / 1000.0, SpringPreset::Smooth).clamp(0.0, 1.1);
-            let exit_alpha = exit_opacity(elapsed, bar_span, exit_ms);
-            let cur_w = ((bar.width as f32) * p.min(1.0)).round() as i32;
-            if cur_w > 0 && exit_alpha > 0.005 {
-                let x = bar.center_x - cur_w / 2;
-                let y = bar.y + idle_float_dy.round() as i32 + exit_lift_px(exit_alpha, height, text.animation);
-                fill_rect_alpha(
-                    dst,
-                    width,
-                    height,
-                    x,
-                    y,
-                    cur_w,
-                    bar.height,
-                    bar.color,
-                    exit_alpha * 0.95,
-                );
+    if let Some(text) = &scene.text {
+        let text_camera_scale = if scene.overscan.is_none() {
+            match scene.motion {
+                CameraMotion::ZoomIn => 1.0 + 0.05 * eased_progress,
+                CameraMotion::ZoomOut => 1.05 - 0.05 * eased_progress,
+                CameraMotion::None => 1.0,
             }
-        }
-    }
-
-    // 4) Subtitle enters staggered after title with multi-property spring.
-    let sub_delay = if text.title.is_some() {
-        let base = match text.animation {
-            TextAnimation::Typewriter | TextAnimation::WordReveal => {
-                ((title_enter_ms as f32) * 0.55).round() as u32
-            }
-            TextAnimation::None => 0,
-            _ => 220.min(duration / 5),
-        };
-        title_delay_ms.saturating_add(base)
-    } else {
-        title_delay_ms
-    };
-    if let Some(subtitle) = &text.subtitle
-        && local_ms >= sub_delay
-    {
-        let sub_elapsed = local_ms - sub_delay;
-        let sub_span = duration.saturating_sub(sub_delay).max(1);
-        let sub_anim = match text.animation {
-            TextAnimation::None => TextAnimation::None,
-            TextAnimation::SlideLeft => TextAnimation::SlideLeft,
-            TextAnimation::Fade => TextAnimation::Fade,
-            _ => TextAnimation::SlideUp,
-        };
-        let sub_enter_ms = if sub_anim == TextAnimation::None {
-            0
         } else {
-            520.min((sub_span * 42) / 100)
+            1.0
         };
-        render_animated_text_block(
-            dst,
-            width,
-            height,
-            subtitle,
-            &[],
-            sub_anim,
-            text.hero_color,
-            sub_elapsed,
-            sub_span,
-            sub_enter_ms,
-            exit_ms,
-            text_camera_scale,
-        );
-    }
 
-    // 5) Animated numeric KPI counter with hero glow and spring count-up.
-    let counter_delay = sub_delay.saturating_add(if text.subtitle.is_some() { 140 } else { 80 });
-    if let Some(counter) = &text.counter
-        && local_ms >= counter_delay
-    {
-        let c_elapsed = local_ms - counter_delay;
-        let c_span = duration.saturating_sub(counter_delay).max(1);
-        let exit_alpha = exit_opacity(c_elapsed, c_span, exit_ms);
-        if exit_alpha > 0.005 && !counter.frames.is_empty() {
-            let t_sec = c_elapsed as f32 / 1000.0;
-            let count_p = spring_eval(t_sec, SpringPreset::Counter).clamp(0.0, 1.0);
-            let enter_p = spring_eval(t_sec, SpringPreset::Bouncy);
-            let idx = ((count_p * ((counter.frames.len() - 1) as f32)).round() as usize)
-                .min(counter.frames.len() - 1);
-            let enter_alpha = enter_p.clamp(0.0, 1.0) * exit_alpha;
-            let lift = exit_lift_px(exit_alpha, height, text.animation);
-            let dy = ((1.0 - enter_p) * ((height as f32) * 0.04) + idle_float_dy).round() as i32 + lift;
-            let scale = (0.86 + 0.14 * enter_p) * text_camera_scale;
+        // Subtle idle breathing for scenes on screen longer than 2 seconds.
+        let idle_float_dy = if duration > 2000 && text.animation != TextAnimation::None {
+            (((local_ms as f32) / 1000.0) * 1.9).sin() * ((height as f32) * 0.004)
+        } else {
+            0.0
+        };
 
-            blit_layer_offset(dst, width, height, &counter.glow, 0, dy, enter_alpha * 0.85);
-            blit_layer_scaled(dst, width, height, &counter.frames[idx], 0, dy, scale, enter_alpha);
+        if let Some(backdrop) = &text.backdrop {
+            let enter_ms = 340.min(duration / 3);
+            let opacity = entrance_exit_opacity(local_ms, duration, enter_ms, exit_ms);
+            let p = spring_eval(local_ms as f32 / 1000.0, SpringPreset::Smooth);
+            let dy = match text.animation {
+                TextAnimation::SlideUp | TextAnimation::WordReveal => {
+                    ((1.0 - p) * ((height as f32) * 0.032)).round() as i32
+                }
+                _ => 0,
+            };
+            blit_layer_offset(dst, width, height, backdrop, 0, dy, opacity);
+        }
 
-            if let Some(label) = &counter.label {
-                let lbl_delay = 160u32;
-                if c_elapsed >= lbl_delay {
-                    let lp = spring_eval((c_elapsed - lbl_delay) as f32 / 1000.0, SpringPreset::Smooth);
-                    let ldy = ((1.0 - lp) * ((height as f32) * 0.025) + idle_float_dy).round() as i32 + lift;
-                    blit_layer_scaled(
+        // 1) Kicker badge enters first (t = 0) with snappy spring (opacity + rise + scale).
+        let title_delay_ms = if text.kicker.is_some() && text.animation != TextAnimation::None {
+            110.min(duration / 8)
+        } else {
+            0
+        };
+        if let Some(kicker) = &text.kicker {
+            let exit_alpha = exit_opacity(local_ms, duration, exit_ms);
+            let p = spring_eval(local_ms as f32 / 1000.0, SpringPreset::Snappy);
+            let enter_alpha = p.clamp(0.0, 1.0);
+            let dy = ((1.0 - p) * ((height as f32) * 0.032) + idle_float_dy * 0.6).round() as i32
+                + exit_lift_px(exit_alpha, height, text.animation);
+            let scale = (0.90 + 0.10 * p) * text_camera_scale;
+            blit_layer_scaled(dst, width, height, kicker, 0, dy, scale, enter_alpha * exit_alpha);
+        }
+
+        // 2) Hero Title (with hero-word highlight pill + glow).
+        let title_enter_ms = match text.animation {
+            TextAnimation::Typewriter => 1100.min((duration * 48) / 100).max(260.min(duration)),
+            TextAnimation::WordReveal => 880.min((duration * 44) / 100).max(260.min(duration)),
+            TextAnimation::None => 0,
+            _ => 560.min((duration * 36) / 100),
+        };
+        if let Some(title) = &text.title
+            && local_ms >= title_delay_ms
+        {
+            let t_elapsed = local_ms - title_delay_ms;
+            let t_span = duration.saturating_sub(title_delay_ms).max(1);
+            render_animated_text_block(
+                dst,
+                width,
+                height,
+                title,
+                &text.highlight_pills,
+                text.animation,
+                text.hero_color,
+                t_elapsed,
+                t_span,
+                title_enter_ms,
+                exit_ms,
+                text_camera_scale,
+            );
+        }
+
+        // 3) Animated hero accent divider bar (staggered right after title).
+        if let Some(bar) = &text.accent_bar {
+            let bar_delay = title_delay_ms.saturating_add(160).min(duration / 4);
+            if local_ms >= bar_delay {
+                let elapsed = local_ms - bar_delay;
+                let bar_span = duration.saturating_sub(bar_delay);
+                let p = spring_eval(elapsed as f32 / 1000.0, SpringPreset::Smooth).clamp(0.0, 1.1);
+                let exit_alpha = exit_opacity(elapsed, bar_span, exit_ms);
+                let cur_w = ((bar.width as f32) * p.min(1.0)).round() as i32;
+                if cur_w > 0 && exit_alpha > 0.005 {
+                    let x = bar.center_x - cur_w / 2;
+                    let y = bar.y
+                        + idle_float_dy.round() as i32
+                        + exit_lift_px(exit_alpha, height, text.animation);
+                    fill_rect_alpha(
                         dst,
                         width,
                         height,
-                        label,
-                        0,
-                        ldy,
-                        (0.95 + 0.05 * lp) * text_camera_scale,
-                        lp.clamp(0.0, 1.0) * exit_alpha,
+                        x,
+                        y,
+                        cur_w,
+                        bar.height,
+                        bar.color,
+                        exit_alpha * 0.95,
                     );
                 }
             }
         }
+
+        // 4) Subtitle enters staggered after title with multi-property spring.
+        let sub_delay = if text.title.is_some() {
+            let base = match text.animation {
+                TextAnimation::Typewriter | TextAnimation::WordReveal => {
+                    ((title_enter_ms as f32) * 0.55).round() as u32
+                }
+                TextAnimation::None => 0,
+                _ => 220.min(duration / 5),
+            };
+            title_delay_ms.saturating_add(base)
+        } else {
+            title_delay_ms
+        };
+        if let Some(subtitle) = &text.subtitle
+            && local_ms >= sub_delay
+        {
+            let sub_elapsed = local_ms - sub_delay;
+            let sub_span = duration.saturating_sub(sub_delay).max(1);
+            let sub_anim = match text.animation {
+                TextAnimation::None => TextAnimation::None,
+                TextAnimation::SlideLeft => TextAnimation::SlideLeft,
+                TextAnimation::Fade => TextAnimation::Fade,
+                _ => TextAnimation::SlideUp,
+            };
+            let sub_enter_ms = if sub_anim == TextAnimation::None {
+                0
+            } else {
+                520.min((sub_span * 42) / 100)
+            };
+            render_animated_text_block(
+                dst,
+                width,
+                height,
+                subtitle,
+                &[],
+                sub_anim,
+                text.hero_color,
+                sub_elapsed,
+                sub_span,
+                sub_enter_ms,
+                exit_ms,
+                text_camera_scale,
+            );
+        }
+
+        // 5) Animated numeric KPI counter with hero glow and spring count-up.
+        let counter_delay = sub_delay.saturating_add(if text.subtitle.is_some() { 140 } else { 80 });
+        if let Some(counter) = &text.counter
+            && local_ms >= counter_delay
+        {
+            let c_elapsed = local_ms - counter_delay;
+            let c_span = duration.saturating_sub(counter_delay).max(1);
+            let exit_alpha = exit_opacity(c_elapsed, c_span, exit_ms);
+            if exit_alpha > 0.005 && !counter.frames.is_empty() {
+                let t_sec = c_elapsed as f32 / 1000.0;
+                let count_p = spring_eval(t_sec, SpringPreset::Counter).clamp(0.0, 1.0);
+                let enter_p = spring_eval(t_sec, SpringPreset::Bouncy);
+                let idx = ((count_p * ((counter.frames.len() - 1) as f32)).round() as usize)
+                    .min(counter.frames.len() - 1);
+                let enter_alpha = enter_p.clamp(0.0, 1.0) * exit_alpha;
+                let lift = exit_lift_px(exit_alpha, height, text.animation);
+                let dy =
+                    ((1.0 - enter_p) * ((height as f32) * 0.04) + idle_float_dy).round() as i32
+                        + lift;
+                let scale = (0.86 + 0.14 * enter_p) * text_camera_scale;
+
+                blit_layer_offset(dst, width, height, &counter.glow, 0, dy, enter_alpha * 0.85);
+                blit_layer_scaled(dst, width, height, &counter.frames[idx], 0, dy, scale, enter_alpha);
+
+                if let Some(label) = &counter.label {
+                    let lbl_delay = 160u32;
+                    if c_elapsed >= lbl_delay {
+                        let lp =
+                            spring_eval((c_elapsed - lbl_delay) as f32 / 1000.0, SpringPreset::Smooth);
+                        let ldy =
+                            ((1.0 - lp) * ((height as f32) * 0.025) + idle_float_dy).round() as i32
+                                + lift;
+                        blit_layer_scaled(
+                            dst,
+                            width,
+                            height,
+                            label,
+                            0,
+                            ldy,
+                            (0.95 + 0.05 * lp) * text_camera_scale,
+                            lp.clamp(0.0, 1.0) * exit_alpha,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6) Staggered bullet cards (4-5 frame / ~150ms offsets, never simultaneous).
+        if !text.bullets.is_empty() {
+            let bullets_base =
+                sub_delay.saturating_add(if text.subtitle.is_some() { 180 } else { 140 });
+            let stagger_ms = 165u32.min(duration / (text.bullets.len() as u32 + 3)).max(70);
+            for (i, card) in text.bullets.iter().enumerate() {
+                let start = bullets_base.saturating_add((i as u32) * stagger_ms);
+                if local_ms < start {
+                    continue;
+                }
+                let b_elapsed = local_ms - start;
+                let b_span = duration.saturating_sub(start).max(1);
+                let exit_alpha = exit_opacity(b_elapsed, b_span, exit_ms);
+                if exit_alpha <= 0.005 {
+                    continue;
+                }
+                let p = spring_eval(b_elapsed as f32 / 1000.0, SpringPreset::Snappy);
+                let alpha = p.clamp(0.0, 1.0) * exit_alpha;
+                let dy = ((1.0 - p) * ((height as f32) * 0.048) + idle_float_dy * 0.7).round() as i32
+                    + exit_lift_px(exit_alpha, height, text.animation);
+                let scale = (0.93 + 0.07 * p) * text_camera_scale;
+                blit_layer_scaled(dst, width, height, card, 0, dy, scale, alpha);
+            }
+        }
     }
 
-    // 6) Staggered bullet cards (4-5 frame / ~150ms offsets, never simultaneous).
-    if !text.bullets.is_empty() {
-        let bullets_base = sub_delay.saturating_add(if text.subtitle.is_some() { 180 } else { 140 });
-        let stagger_ms = 165u32.min(duration / (text.bullets.len() as u32 + 3)).max(70);
-        for (i, card) in text.bullets.iter().enumerate() {
-            let start = bullets_base.saturating_add((i as u32) * stagger_ms);
-            if local_ms < start {
-                continue;
-            }
-            let b_elapsed = local_ms - start;
-            let b_span = duration.saturating_sub(start).max(1);
-            let exit_alpha = exit_opacity(b_elapsed, b_span, exit_ms);
-            if exit_alpha <= 0.005 {
-                continue;
-            }
-            let p = spring_eval(b_elapsed as f32 / 1000.0, SpringPreset::Snappy);
-            let alpha = p.clamp(0.0, 1.0) * exit_alpha;
-            let dy = ((1.0 - p) * ((height as f32) * 0.048) + idle_float_dy * 0.7).round() as i32
-                + exit_lift_px(exit_alpha, height, text.animation);
-            let scale = (0.93 + 0.07 * p) * text_camera_scale;
-            blit_layer_scaled(dst, width, height, card, 0, dy, scale, alpha);
-        }
+    if !scene.shapes.is_empty() {
+        render_shapes(
+            &scene.shapes,
+            ShapeLayer::AboveText,
+            local_ms,
+            global_time_ms,
+            duration,
+            exit_ms,
+            width,
+            height,
+            dst,
+        );
     }
 }
 
@@ -3300,4 +3363,551 @@ fn envelope(elapsed_ms: u32, span_ms: u32, fade_ms: u32) -> f32 {
     let remaining = span_ms.saturating_sub(elapsed_ms);
     let fade_out = (remaining as f32 / fade_ms as f32).clamp(0.0, 1.0);
     smoothstep(fade_in.min(fade_out))
+}
+
+fn prepare_shapes(
+    specs: &[ShapeSpec],
+    hero_color: [u8; 4],
+    canvas_w: u32,
+    canvas_h: u32,
+    scene_idx: usize,
+) -> Result<Vec<PreparedShape>, BoxError> {
+    let mut out = Vec::with_capacity(specs.len());
+    for (i, spec) in specs.iter().enumerate() {
+        let color = match spec.color.as_deref() {
+            Some(c) => parse_color(c)?,
+            None => hero_color,
+        };
+        let stroke_color = spec
+            .stroke_color
+            .as_deref()
+            .map(parse_color)
+            .transpose()?;
+        let sprite = rasterize_shape_sprite(spec, color, stroke_color, canvas_w, canvas_h)?;
+        let glow = spec.glow.then(|| {
+            let d = sprite
+                .width()
+                .max(sprite.height())
+                .saturating_add(72)
+                .clamp(64, 340);
+            make_glow_orb(d, color, 82)
+        });
+
+        let to_x_px = spec.x * canvas_w as f32;
+        let to_y_px = spec.y * canvas_h as f32;
+        let from_x_px = spec.from_x.unwrap_or(spec.x) * canvas_w as f32;
+        let from_y_px = spec.from_y.unwrap_or(spec.y) * canvas_h as f32;
+        let to_scale = spec.to_scale.unwrap_or(1.0);
+        let default_from_scale = if spec.from_x.is_some() || spec.from_y.is_some() {
+            0.92 * to_scale
+        } else {
+            0.68 * to_scale
+        };
+        let from_scale = spec.from_scale.unwrap_or(default_from_scale);
+        let to_rotation_rad = spec.rotation.to_radians();
+        let from_rotation_rad = spec.from_rotation.unwrap_or(spec.rotation).to_radians();
+
+        out.push(PreparedShape {
+            kind: spec.kind,
+            layer: spec.layer,
+            sprite,
+            glow,
+            from_x_px,
+            to_x_px,
+            from_y_px,
+            to_y_px,
+            from_scale,
+            to_scale,
+            from_rotation_rad,
+            to_rotation_rad,
+            base_opacity: spec.opacity.unwrap_or(1.0),
+            delay_ms: spec.delay_ms,
+            loop_motion: spec.loop_motion,
+            phase: (scene_idx as f32) * 1.1 + (i as f32) * 0.85,
+        });
+    }
+    Ok(out)
+}
+
+fn skia_paint(color: [u8; 4]) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color(SkiaColor::from_rgba8(
+        color[0], color[1], color[2], color[3],
+    ));
+    paint.anti_alias = true;
+    paint
+}
+
+fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> RgbaImage {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    for (src, dst) in pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = src[3];
+        if a == 0 {
+            *dst = [0, 0, 0, 0];
+        } else if a == 255 {
+            *dst = *src;
+        } else {
+            let a16 = u16::from(a);
+            dst[0] = ((u16::from(src[0]) * 255) / a16).min(255) as u8;
+            dst[1] = ((u16::from(src[1]) * 255) / a16).min(255) as u8;
+            dst[2] = ((u16::from(src[2]) * 255) / a16).min(255) as u8;
+            dst[3] = a;
+        }
+    }
+    RgbaImage::from_raw(w, h, out).expect("pixmap dimensions always match output buffer")
+}
+
+fn build_rounded_rect_path(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+) -> Option<resvg::tiny_skia::Path> {
+    let r = r.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let k = r * 0.552_284_8;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    if r > 0.0 {
+        pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    }
+    pb.line_to(x + w, y + h - r);
+    if r > 0.0 {
+        pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    }
+    pb.line_to(x + r, y + h);
+    if r > 0.0 {
+        pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    }
+    pb.line_to(x, y + r);
+    if r > 0.0 {
+        pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    }
+    pb.close();
+    pb.finish()
+}
+
+fn rasterize_shape_sprite(
+    spec: &ShapeSpec,
+    color: [u8; 4],
+    stroke_color: Option<[u8; 4]>,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Result<RgbaImage, BoxError> {
+    let min_dim = canvas_w.min(canvas_h) as f32;
+    let cw = canvas_w as f32;
+    let ch = canvas_h as f32;
+
+    if spec.kind == ShapeKind::Svg {
+        let markup = spec
+            .svg
+            .as_deref()
+            .ok_or("SVG shape requires non-empty 'svg' markup.")?;
+        let opts = usvg::Options {
+            resources_dir: None,
+            ..usvg::Options::default()
+        };
+        let tree = usvg::Tree::from_str(markup, &opts)
+            .map_err(|err| format!("Could not parse inline SVG: {err}"))?;
+        let tree_size = tree.size();
+        let src_w = tree_size.width();
+        let src_h = tree_size.height();
+        if !src_w.is_finite() || !src_h.is_finite() || src_w <= 0.0 || src_h <= 0.0 {
+            return Err("Inline SVG must have positive finite dimensions or viewBox.".into());
+        }
+        let max_w = (spec.width.unwrap_or(0.20) * cw).clamp(16.0, cw);
+        let max_h = (spec.height.unwrap_or(0.28) * ch).clamp(16.0, ch);
+        let scale = (max_w / src_w).min(max_h / src_h);
+        let out_w = ((src_w * scale).ceil() as u32).clamp(16, canvas_w);
+        let out_h = ((src_h * scale).ceil() as u32).clamp(16, canvas_h);
+        let mut pixmap =
+            Pixmap::new(out_w, out_h).ok_or("Could not allocate pixmap for inline SVG.")?;
+        let offset_x = ((out_w as f32) - src_w * scale) * 0.5;
+        let offset_y = ((out_h as f32) - src_h * scale) * 0.5;
+        let transform = Transform::from_translate(offset_x, offset_y).pre_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        return Ok(pixmap_to_straight_rgba(&pixmap));
+    }
+
+    let stroke_w = spec.stroke_width.unwrap_or(match spec.kind {
+        ShapeKind::Ring => (min_dim * 0.008).clamp(2.5, 6.0),
+        ShapeKind::Line | ShapeKind::Arrow => (min_dim * 0.009).clamp(3.0, 7.0),
+        _ => 2.0,
+    });
+    let pad = (stroke_w + 4.0).ceil();
+
+    let (pw, ph): (u32, u32) = match spec.kind {
+        ShapeKind::Circle | ShapeKind::Ring | ShapeKind::Spark => {
+            let d = spec
+                .width
+                .map(|w| w * cw)
+                .or_else(|| spec.height.map(|h| h * ch))
+                .unwrap_or(min_dim * 0.18)
+                .clamp(16.0, cw.max(ch));
+            let side = (d + pad * 2.0).ceil() as u32;
+            (side.clamp(16, canvas_w), side.clamp(16, canvas_h))
+        }
+        ShapeKind::Line | ShapeKind::Arrow => {
+            let w = (spec.width.unwrap_or(0.22) * cw).clamp(24.0, cw);
+            let h = spec
+                .height
+                .map(|h| h * ch)
+                .unwrap_or((stroke_w * 5.2).max(28.0))
+                .clamp(16.0, ch);
+            (
+                (w + pad * 2.0).ceil().clamp(24.0, cw) as u32,
+                (h + pad * 2.0).ceil().clamp(16.0, ch) as u32,
+            )
+        }
+        ShapeKind::Bar => {
+            let w = (spec.width.unwrap_or(0.075) * cw).clamp(14.0, cw);
+            let h = (spec.height.unwrap_or(0.28) * ch).clamp(20.0, ch);
+            (w.ceil() as u32, h.ceil() as u32)
+        }
+        ShapeKind::Rect | ShapeKind::RoundedRect => {
+            let w = (spec.width.unwrap_or(0.24) * cw).clamp(16.0, cw);
+            let h = (spec.height.unwrap_or(0.16) * ch).clamp(16.0, ch);
+            (
+                (w + pad * 2.0).ceil().clamp(16.0, cw) as u32,
+                (h + pad * 2.0).ceil().clamp(16.0, ch) as u32,
+            )
+        }
+        ShapeKind::Svg => unreachable!("handled above"),
+    };
+
+    let mut pixmap = Pixmap::new(pw, ph).ok_or("Could not allocate pixmap for vector shape.")?;
+    let fill_paint = skia_paint(color);
+    let outline_paint = stroke_color.map(skia_paint);
+    let mut stroke = Stroke {
+        width: stroke_w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    match spec.kind {
+        ShapeKind::Circle => {
+            let cx = (pw as f32) * 0.5;
+            let cy = (ph as f32) * 0.5;
+            let r = (cx.min(cy) - pad).max(4.0);
+            if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+                pixmap.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+                if let Some(sp) = &outline_paint {
+                    pixmap.stroke_path(&path, sp, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        ShapeKind::Ring => {
+            let cx = (pw as f32) * 0.5;
+            let cy = (ph as f32) * 0.5;
+            let r = (cx.min(cy) - pad).max(4.0);
+            let ring_paint = outline_paint.unwrap_or(fill_paint);
+            if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+                pixmap.stroke_path(&path, &ring_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        ShapeKind::Rect | ShapeKind::RoundedRect => {
+            let rx = pad;
+            let ry = pad;
+            let rw = ((pw as f32) - pad * 2.0).max(4.0);
+            let rh = ((ph as f32) - pad * 2.0).max(4.0);
+            let radius = if spec.kind == ShapeKind::RoundedRect {
+                (rw.min(rh) * 0.22).clamp(6.0, 28.0)
+            } else {
+                0.0
+            };
+            if let Some(path) = build_rounded_rect_path(rx, ry, rw, rh, radius) {
+                pixmap.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+                if let Some(sp) = &outline_paint {
+                    pixmap.stroke_path(&path, sp, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        ShapeKind::Bar => {
+            let rw = pw as f32;
+            let rh = ph as f32;
+            let radius = (rw * 0.28).clamp(4.0, 18.0);
+            if let Some(path) = build_rounded_rect_path(0.0, 0.0, rw, rh, radius) {
+                pixmap.fill_path(&path, &fill_paint, FillRule::Winding, Transform::identity(), None);
+                if let Some(sp) = &outline_paint {
+                    pixmap.stroke_path(&path, sp, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        ShapeKind::Line => {
+            let cy = (ph as f32) * 0.5;
+            let mut pb = PathBuilder::new();
+            pb.move_to(pad, cy);
+            pb.line_to((pw as f32) - pad, cy);
+            if let Some(path) = pb.finish() {
+                let line_paint = outline_paint.unwrap_or(fill_paint);
+                pixmap.stroke_path(&path, &line_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        ShapeKind::Arrow => {
+            let cy = (ph as f32) * 0.5;
+            let head_len = ((ph as f32) * 0.42).clamp(10.0, (pw as f32) * 0.35);
+            let head_half = ((ph as f32) * 0.34).clamp(7.0, (ph as f32) * 0.44);
+            let tip_x = (pw as f32) - pad;
+            let shaft_end = (tip_x - head_len * 0.65).max(pad + 2.0);
+            let arrow_paint = outline_paint.unwrap_or(fill_paint);
+
+            let mut shaft = PathBuilder::new();
+            shaft.move_to(pad, cy);
+            shaft.line_to(shaft_end, cy);
+            if let Some(path) = shaft.finish() {
+                pixmap.stroke_path(&path, &arrow_paint, &stroke, Transform::identity(), None);
+            }
+
+            let mut head = PathBuilder::new();
+            head.move_to(tip_x, cy);
+            head.line_to(tip_x - head_len, cy - head_half);
+            head.line_to(tip_x - head_len, cy + head_half);
+            head.close();
+            if let Some(path) = head.finish() {
+                pixmap.fill_path(&path, &arrow_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        ShapeKind::Spark => {
+            // 12-ray radial spark mark (inspired by Remotion motion-patterns §10).
+            let cx = (pw as f32) * 0.5;
+            let cy = (ph as f32) * 0.5;
+            let outer_r = (cx.min(cy) - pad).max(8.0);
+            let inner_r = outer_r * 0.24;
+            stroke.width = (outer_r * 0.16).clamp(2.5, 10.0);
+            let rays = 12usize;
+            for i in 0..rays {
+                let angle = (i as f32) * std::f32::consts::TAU / (rays as f32);
+                let (sin_a, cos_a) = angle.sin_cos();
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx + cos_a * inner_r, cy + sin_a * inner_r);
+                pb.line_to(cx + cos_a * outer_r, cy + sin_a * outer_r);
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &fill_paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        ShapeKind::Svg => unreachable!("handled above"),
+    }
+
+    Ok(pixmap_to_straight_rgba(&pixmap))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_shapes(
+    shapes: &[PreparedShape],
+    target_layer: ShapeLayer,
+    local_ms: u32,
+    global_time_ms: u32,
+    duration_ms: u32,
+    exit_ms: u32,
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) {
+    let t_global = global_time_ms as f32 / 1000.0;
+    for shape in shapes {
+        if shape.layer != target_layer || local_ms < shape.delay_ms {
+            continue;
+        }
+        let elapsed = local_ms - shape.delay_ms;
+        let span = duration_ms.saturating_sub(shape.delay_ms).max(1);
+        let exit_alpha = exit_opacity(elapsed, span, exit_ms);
+        if exit_alpha <= 0.004 {
+            continue;
+        }
+        let t_sec = elapsed as f32 / 1000.0;
+        let preset = match shape.kind {
+            ShapeKind::Bar | ShapeKind::Line => SpringPreset::Smooth,
+            ShapeKind::Spark | ShapeKind::Svg => SpringPreset::Bouncy,
+            _ => SpringPreset::Snappy,
+        };
+        let p = spring_eval(t_sec, preset);
+        let alpha = p.clamp(0.0, 1.0) * exit_alpha * shape.base_opacity;
+        if alpha <= 0.004 {
+            continue;
+        }
+
+        let mut cx = shape.from_x_px + (shape.to_x_px - shape.from_x_px) * p;
+        let mut cy = shape.from_y_px + (shape.to_y_px - shape.from_y_px) * p;
+        let mut scale = shape.from_scale + (shape.to_scale - shape.from_scale) * p;
+        let mut rot = shape.from_rotation_rad + (shape.to_rotation_rad - shape.from_rotation_rad) * p;
+
+        let lp = t_global + shape.phase;
+        match shape.loop_motion {
+            ShapeLoop::None => {}
+            ShapeLoop::Float => {
+                cy += (lp * 2.2).sin() * ((height as f32) * 0.015);
+            }
+            ShapeLoop::Pulse => {
+                scale *= 1.0 + 0.065 * (lp * 3.0).sin();
+            }
+            ShapeLoop::Spin => {
+                rot += t_sec * 0.95;
+            }
+            ShapeLoop::Orbit => {
+                cx += (lp * 1.4).cos() * ((width as f32) * 0.024);
+                cy += (lp * 1.4).sin() * ((height as f32) * 0.024);
+            }
+        }
+
+        if let Some(glow) = &shape.glow {
+            let gx = (cx - (glow.width() as f32) * 0.5).round() as i32;
+            let gy = (cy - (glow.height() as f32) * 0.5).round() as i32;
+            blit_image_at(dst, width, height, glow, gx, gy, alpha * 0.85);
+        }
+
+        if shape.kind == ShapeKind::Bar && rot.abs() < 0.002 {
+            // Grow vertical bars cleanly upward from their bottom baseline.
+            let full_w = shape.sprite.width();
+            let full_h = shape.sprite.height();
+            let cur_h = (((full_h as f32) * p.clamp(0.02, 1.08)).round() as u32).clamp(2, full_h);
+            let bottom_y = (cy + (full_h as f32) * 0.5).round() as i32;
+            let dst_x = (cx - (full_w as f32) * 0.5).round() as i32;
+            let dst_y = bottom_y - cur_h as i32;
+            blit_subrect_offset(
+                dst,
+                width,
+                height,
+                &shape.sprite,
+                0,
+                0,
+                full_w,
+                cur_h,
+                dst_x,
+                dst_y,
+                alpha,
+            );
+        } else if rot.abs() < 0.002 {
+            let base_x = (cx - (shape.sprite.width() as f32) * 0.5).round() as i32;
+            let base_y = (cy - (shape.sprite.height() as f32) * 0.5).round() as i32;
+            blit_image_scaled(dst, width, height, &shape.sprite, base_x, base_y, 0, 0, scale, alpha);
+        } else {
+            blit_image_transformed(dst, width, height, &shape.sprite, cx, cy, scale, rot, alpha);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_image_transformed(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    img: &RgbaImage,
+    center_x: f32,
+    center_y: f32,
+    scale_factor: f32,
+    rotation_rad: f32,
+    opacity: f32,
+) {
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+    if alpha_scale <= 0.002 || scale_factor <= 0.05 {
+        return;
+    }
+    let sw = img.width() as i32;
+    let sh = img.height() as i32;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+
+    let (sin_r, cos_r) = rotation_rad.sin_cos();
+    let half_w = (sw as f32) * 0.5 * scale_factor;
+    let half_h = (sh as f32) * 0.5 * scale_factor;
+    let bound_x = (half_w * cos_r.abs() + half_h * sin_r.abs()).ceil() as i32 + 1;
+    let bound_y = (half_w * sin_r.abs() + half_h * cos_r.abs()).ceil() as i32 + 1;
+
+    let dw = dst_w as i32;
+    let dh = dst_h as i32;
+    let x0 = (center_x.floor() as i32 - bound_x).max(0);
+    let y0 = (center_y.floor() as i32 - bound_y).max(0);
+    let x1 = (center_x.ceil() as i32 + bound_x).min(dw);
+    let y1 = (center_y.ceil() as i32 + bound_y).min(dh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let inv_scale = 1.0 / scale_factor;
+    let src_cx = (sw as f32) * 0.5 - 0.5;
+    let src_cy = (sh as f32) * 0.5 - 0.5;
+    let src_raw = img.as_raw();
+    let src_stride = sw as usize * 4;
+    let dst_stride = dw as usize * 4;
+    let max_sx = sw - 1;
+    let max_sy = sh - 1;
+
+    for py in y0..y1 {
+        let dy = (py as f32) + 0.5 - center_y;
+        let dst_row = &mut dst[py as usize * dst_stride..];
+        for px in x0..x1 {
+            let dx = (px as f32) + 0.5 - center_x;
+            let fx = (dx * cos_r + dy * sin_r) * inv_scale + src_cx;
+            let fy = (-dx * sin_r + dy * cos_r) * inv_scale + src_cy;
+            if fx < -0.5 || fy < -0.5 || fx > (sw as f32) - 0.5 || fy > (sh as f32) - 0.5 {
+                continue;
+            }
+            let sx0 = (fx.floor() as i32).clamp(0, max_sx);
+            let sy0 = (fy.floor() as i32).clamp(0, max_sy);
+            let sx1 = (sx0 + 1).min(max_sx);
+            let sy1 = (sy0 + 1).min(max_sy);
+            let tx = (fx - sx0 as f32).clamp(0.0, 1.0);
+            let ty = (fy - sy0 as f32).clamp(0.0, 1.0);
+
+            let row0 = &src_raw[sy0 as usize * src_stride..];
+            let row1 = &src_raw[sy1 as usize * src_stride..];
+            let i00 = sx0 as usize * 4;
+            let i10 = sx1 as usize * 4;
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+
+            let a00 = f32::from(row0[i00 + 3]) * w00;
+            let a10 = f32::from(row0[i10 + 3]) * w10;
+            let a01 = f32::from(row1[i00 + 3]) * w01;
+            let a11 = f32::from(row1[i10 + 3]) * w11;
+            let a_sum = a00 + a10 + a01 + a11;
+            if a_sum <= 0.5 {
+                continue;
+            }
+            let sa = (a_sum * alpha_scale).round().clamp(0.0, 255.0) as u16;
+            if sa == 0 {
+                continue;
+            }
+            let inv_a = 1.0 / a_sum;
+            let sr = ((f32::from(row0[i00]) * a00
+                + f32::from(row0[i10]) * a10
+                + f32::from(row1[i00]) * a01
+                + f32::from(row1[i10]) * a11)
+                * inv_a)
+                .clamp(0.0, 255.0) as u16;
+            let sg = ((f32::from(row0[i00 + 1]) * a00
+                + f32::from(row0[i10 + 1]) * a10
+                + f32::from(row1[i00 + 1]) * a01
+                + f32::from(row1[i10 + 1]) * a11)
+                * inv_a)
+                .clamp(0.0, 255.0) as u16;
+            let sb = ((f32::from(row0[i00 + 2]) * a00
+                + f32::from(row0[i10 + 2]) * a10
+                + f32::from(row1[i00 + 2]) * a01
+                + f32::from(row1[i10 + 2]) * a11)
+                * inv_a)
+                .clamp(0.0, 255.0) as u16;
+
+            let d = px as usize * 4;
+            let inv = 255 - sa;
+            dst_row[d] = ((sr * sa + u16::from(dst_row[d]) * inv) / 255) as u8;
+            dst_row[d + 1] = ((sg * sa + u16::from(dst_row[d + 1]) * inv) / 255) as u8;
+            dst_row[d + 2] = ((sb * sa + u16::from(dst_row[d + 2]) * inv) / 255) as u8;
+            dst_row[d + 3] = 255;
+        }
+    }
 }

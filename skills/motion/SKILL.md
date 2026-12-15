@@ -33,13 +33,19 @@ Never claim a video or GIF exists unless `render_motion` returned a verified cli
    - **PAYOFF / STAT BEAT (3.0–4.0s, when numbers fit):** Use `counter` (`{ from: 0, to: 94, suffix: "%", label: "..." }`) for dramatic spring-animated statistics or key numbers.
    - **CTA / CLOSING (2.5–3.5s):** Calm, focused takeaway or action with `highlight` on the action word, `text_animation: "pop"`, `transition: "fade"`.
 
-5. **Every still image gets Ken Burns motion.** When attaching user images (`img-1`, `img-2`, ...), alternate `motion: "zoom_in"` and `"zoom_out"` across consecutive shots so no photo sits dead on screen.
+5. **Draw animated vector objects & custom SVG illustrations via `shapes`.** Never leave scenes bare when a visual metaphor makes the idea click immediately:
+   - Use `kind: "svg"` with clean, self-contained `<svg viewBox="0 0 64 64">...</svg>` markup (using theme hex colors, bold strokes, clean shapes — no external URLs, `<image>`, or `<script>`) to draw bespoke icons and illustrations (padlock, shield, server, laptop, document, rocket, lightbulb, workflow nodes).
+   - Use geometric primitives (`circle`, `ring`, `rect`, `rounded_rect`, `line`, `arrow`, `bar`, `spark`) for diagrams, growing bar charts (`kind: "bar"` grows upward from its baseline automatically), connecting arrows (`rotation` sets angle in degrees), pulsing accent rings, and spinning radial sparks.
+   - All `x`, `y`, `width`, `height` coordinates are normalized `0.0–1.0` relative to the canvas. Place hero icons cleanly in open space so they never collide with centered text (for example: hero SVG icon at `y: 0.22` with `text_position: "bottom"`, or decorative subtle `ring`/`spark` at `opacity: 0.22` behind text with `layer: "behind_text"`).
+   - Animate every object with keyframes (`from_x`, `from_y`, `from_scale`, `to_scale`, `from_rotation`, `rotation`, `delay_ms`) and `loop_motion` (`"float"`, `"pulse"`, `"spin"`, `"orbit"`). Set `glow: true` on at most ONE focal object per scene.
 
-6. **Keep text scannable and concise.**
+6. **Every still image gets Ken Burns motion.** When attaching user images (`img-1`, `img-2`, ...), alternate `motion: "zoom_in"` and `"zoom_out"` across consecutive shots so no photo sits dead on screen.
+
+7. **Keep text scannable and concise.**
    - Titles: 2–7 words max.
    - Subtitles: 1 short line (<= 12 words).
    - Bullets: 2–4 concise items per scene (<= 9 words each).
-   - Avoid emoji as icons (they render inconsistently and break the 60/30/10 palette). Use clean uppercase `kicker` badges and structured `bullets` instead.
+   - Avoid emoji as icons (they render inconsistently and break the 60/30/10 palette). Use `shapes` (inline `<svg>` icons or primitives) and uppercase `kicker` badges instead.
 
 ## Technical Constraints
 - Only reference image asset IDs explicitly listed in the system prompt (such as `img-1`, `img-2`). Omit `image` (or leave it empty) for text-only motion graphics scenes. Never invent file paths or shell commands.

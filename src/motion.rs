@@ -28,6 +28,9 @@ const MAX_TOTAL_MS: u32 = 60_000;
 const MAX_SCENES: usize = 12;
 const MAX_OVERLAYS: usize = 16;
 const MAX_BULLETS: usize = 5;
+const MAX_SHAPES: usize = 16;
+const MAX_SVG_BYTES: usize = 16 * 1024;
+const MAX_SVG_NODES: usize = 256;
 const MAX_FRAMES: u32 = 1800;
 const MAX_TEXT_CHARS: usize = 240;
 pub(super) const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -277,6 +280,77 @@ pub struct MotionSpec {
     pub overlays: Vec<TextOverlay>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    #[default]
+    Circle,
+    Ring,
+    Rect,
+    RoundedRect,
+    Line,
+    Arrow,
+    Bar,
+    Spark,
+    Svg,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeLoop {
+    #[default]
+    None,
+    Float,
+    Pulse,
+    Spin,
+    Orbit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeLayer {
+    #[default]
+    BehindText,
+    AboveText,
+}
+
+fn default_half() -> f32 {
+    0.5
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShapeSpec {
+    pub kind: ShapeKind,
+    #[serde(default = "default_half")]
+    pub x: f32,
+    #[serde(default = "default_half")]
+    pub y: f32,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub color: Option<String>,
+    pub stroke_color: Option<String>,
+    pub stroke_width: Option<f32>,
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub rotation: f32,
+    pub svg: Option<String>,
+    #[serde(default)]
+    pub layer: ShapeLayer,
+    #[serde(default)]
+    pub delay_ms: u32,
+    pub duration_ms: Option<u32>,
+    pub from_x: Option<f32>,
+    pub from_y: Option<f32>,
+    pub from_scale: Option<f32>,
+    pub to_scale: Option<f32>,
+    pub from_rotation: Option<f32>,
+    #[serde(default)]
+    pub loop_motion: ShapeLoop,
+    #[serde(default)]
+    pub glow: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
@@ -294,6 +368,8 @@ pub struct Scene {
     #[serde(default)]
     pub bullets: Vec<String>,
     pub counter: Option<CounterSpec>,
+    #[serde(default)]
+    pub shapes: Vec<ShapeSpec>,
     pub text_position: Option<TextPosition>,
     pub text_color: Option<String>,
     #[serde(default)]
@@ -550,6 +626,35 @@ impl Job {
                 "label": { "type": "string" }
             }
         });
+        let shape_schema = json!({
+            "type": "object",
+            "required": ["kind"],
+            "additionalProperties": false,
+            "description": "Animated vector primitive or inline SVG object with normalized 0.0–1.0 canvas coordinates",
+            "properties": {
+                "kind": { "type": "string", "enum": ["circle", "ring", "rect", "rounded_rect", "line", "arrow", "bar", "spark", "svg"] },
+                "x": { "type": "number", "minimum": -0.5, "maximum": 1.5, "description": "Target normalized center X (0.0 left, 0.5 center, 1.0 right)" },
+                "y": { "type": "number", "minimum": -0.5, "maximum": 1.5, "description": "Target normalized center Y (0.0 top, 0.5 center, 1.0 bottom)" },
+                "width": { "type": "number", "minimum": 0.01, "maximum": 1.5, "description": "Normalized width relative to canvas width" },
+                "height": { "type": "number", "minimum": 0.01, "maximum": 1.5, "description": "Normalized height relative to canvas height" },
+                "color": { "type": "string", "description": "Optional fill color in #RRGGBB (defaults to scene hero color)" },
+                "stroke_color": { "type": "string", "description": "Optional outline/stroke color in #RRGGBB" },
+                "stroke_width": { "type": "number", "minimum": 0.5, "maximum": 32.0 },
+                "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "rotation": { "type": "number", "minimum": -3600.0, "maximum": 3600.0, "description": "Target rotation in degrees" },
+                "svg": { "type": "string", "description": "Inline <svg viewBox='...'>...</svg> markup when kind is 'svg' (no external URLs/images/scripts)" },
+                "layer": { "type": "string", "enum": ["behind_text", "above_text"], "description": "Draw order relative to scene text (default: behind_text)" },
+                "delay_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SCENE_MS },
+                "duration_ms": { "type": "integer", "minimum": 50, "maximum": MAX_SCENE_MS },
+                "from_x": { "type": "number", "minimum": -0.5, "maximum": 1.5 },
+                "from_y": { "type": "number", "minimum": -0.5, "maximum": 1.5 },
+                "from_scale": { "type": "number", "minimum": 0.05, "maximum": 3.0 },
+                "to_scale": { "type": "number", "minimum": 0.05, "maximum": 3.0 },
+                "from_rotation": { "type": "number", "minimum": -3600.0, "maximum": 3600.0 },
+                "loop_motion": { "type": "string", "enum": ["none", "float", "pulse", "spin", "orbit"], "description": "Continuous ambient motion while visible" },
+                "glow": { "type": "boolean", "description": "Render a soft hero glow behind this object" }
+            }
+        });
         let scene_schema = json!({
             "type": "object",
             "required": ["duration_ms"],
@@ -572,6 +677,12 @@ impl Job {
                     "description": "Up to 5 concise points rendered as staggered spring-animated cards"
                 },
                 "counter": counter_schema,
+                "shapes": {
+                    "type": "array",
+                    "maxItems": MAX_SHAPES,
+                    "items": shape_schema,
+                    "description": "Up to 16 animated vector primitives or inline SVG objects (icons, diagrams, bars, rings, sparks, arrows)"
+                },
                 "text_position": { "type": "string", "enum": ["top", "center", "bottom"] },
                 "text_color": { "type": "string", "description": "Optional text color override in #RRGGBB" },
                 "text_animation": { "type": "string", "enum": ["slide_up", "slide_left", "pop", "typewriter", "word_reveal", "fade", "none"], "description": "Kinetic animation style for title (default: slide_up)" },
@@ -808,6 +919,12 @@ impl MotionSpec {
             for bullet in &scene.bullets {
                 validate_text(bullet)?;
             }
+            if scene.shapes.len() > MAX_SHAPES {
+                return Err(format!("Provide at most {MAX_SHAPES} shapes per scene.").into());
+            }
+            for shape in &mut scene.shapes {
+                validate_shape(shape, scene.duration_ms)?;
+            }
             if let Some(tms) = scene.transition_ms
                 && tms > 2000
             {
@@ -900,6 +1017,148 @@ fn validate_text(value: &str) -> Result<(), BoxError> {
     }
     if value.chars().any(|c| c.is_control() && c != '\n') {
         return Err("Text cannot contain control characters.".into());
+    }
+    Ok(())
+}
+
+fn validate_shape(shape: &mut ShapeSpec, scene_duration_ms: u32) -> Result<(), BoxError> {
+    let check_coord = |v: f32, name: &str| -> Result<(), BoxError> {
+        if !v.is_finite() || !(-0.5..=1.5).contains(&v) {
+            return Err(format!("Shape '{name}' must be between -0.5 and 1.5.").into());
+        }
+        Ok(())
+    };
+    check_coord(shape.x, "x")?;
+    check_coord(shape.y, "y")?;
+    if let Some(fx) = shape.from_x {
+        check_coord(fx, "from_x")?;
+    }
+    if let Some(fy) = shape.from_y {
+        check_coord(fy, "from_y")?;
+    }
+    if let Some(w) = shape.width
+        && (!w.is_finite() || !(0.01..=1.5).contains(&w))
+    {
+        return Err("Shape width must be between 0.01 and 1.5.".into());
+    }
+    if let Some(h) = shape.height
+        && (!h.is_finite() || !(0.01..=1.5).contains(&h))
+    {
+        return Err("Shape height must be between 0.01 and 1.5.".into());
+    }
+    if let Some(sw) = shape.stroke_width
+        && (!sw.is_finite() || !(0.5..=32.0).contains(&sw))
+    {
+        return Err("Shape stroke_width must be between 0.5 and 32.0.".into());
+    }
+    if let Some(op) = shape.opacity
+        && (!op.is_finite() || !(0.0..=1.0).contains(&op))
+    {
+        return Err("Shape opacity must be between 0.0 and 1.0.".into());
+    }
+    if !shape.rotation.is_finite() || !(-3600.0..=3600.0).contains(&shape.rotation) {
+        return Err("Shape rotation must be between -3600 and 3600 degrees.".into());
+    }
+    if let Some(fr) = shape.from_rotation
+        && (!fr.is_finite() || !(-3600.0..=3600.0).contains(&fr))
+    {
+        return Err("Shape from_rotation must be between -3600 and 3600 degrees.".into());
+    }
+    if let Some(fs) = shape.from_scale
+        && (!fs.is_finite() || !(0.05..=3.0).contains(&fs))
+    {
+        return Err("Shape from_scale must be between 0.05 and 3.0.".into());
+    }
+    if let Some(ts) = shape.to_scale
+        && (!ts.is_finite() || !(0.05..=3.0).contains(&ts))
+    {
+        return Err("Shape to_scale must be between 0.05 and 3.0.".into());
+    }
+    if shape.delay_ms > scene_duration_ms {
+        shape.delay_ms = scene_duration_ms;
+    }
+    if let Some(d) = shape.duration_ms
+        && !(50..=MAX_SCENE_MS).contains(&d)
+    {
+        return Err(format!("Shape duration_ms must be between 50 and {MAX_SCENE_MS}.").into());
+    }
+
+    shape.color = normalize_optional_string(shape.color.take());
+    shape.stroke_color = normalize_optional_string(shape.stroke_color.take());
+    shape.svg = normalize_optional_string(shape.svg.take());
+    if let Some(color) = shape.color.as_deref() {
+        parse_color(color)?;
+    }
+    if let Some(stroke) = shape.stroke_color.as_deref() {
+        parse_color(stroke)?;
+    }
+
+    if shape.kind == ShapeKind::Svg {
+        let Some(svg) = shape.svg.as_deref() else {
+            return Err("SVG shape requires non-empty 'svg' markup.".into());
+        };
+        validate_svg_markup(svg)?;
+    } else {
+        shape.svg = None;
+    }
+    Ok(())
+}
+
+fn validate_svg_markup(svg: &str) -> Result<(), BoxError> {
+    if svg.len() > MAX_SVG_BYTES {
+        return Err(format!("Inline SVG cannot exceed {MAX_SVG_BYTES} bytes.").into());
+    }
+    if svg
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err("Inline SVG cannot contain control characters.".into());
+    }
+    let doc = roxmltree::Document::parse(svg)
+        .map_err(|err| format!("Invalid inline SVG markup: {err}"))?;
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("svg") {
+        return Err("Inline SVG root element must be <svg>.".into());
+    }
+    let mut node_count = 0usize;
+    for node in doc.descendants() {
+        node_count += 1;
+        if node_count > MAX_SVG_NODES {
+            return Err(format!("Inline SVG exceeds {MAX_SVG_NODES} XML nodes.").into());
+        }
+        if !node.is_element() {
+            continue;
+        }
+        let tag = node.tag_name().name().to_ascii_lowercase();
+        if matches!(
+            tag.as_str(),
+            "script"
+                | "foreignobject"
+                | "image"
+                | "feimage"
+                | "iframe"
+                | "object"
+                | "embed"
+                | "audio"
+                | "video"
+        ) {
+            return Err(format!("Inline SVG element <{tag}> is not allowed.").into());
+        }
+        for attr in node.attributes() {
+            let name = attr.name().to_ascii_lowercase();
+            if name.starts_with("on") {
+                return Err(format!("Inline SVG attribute '{name}' is not allowed.").into());
+            }
+            let val = attr.value().to_ascii_lowercase();
+            if val.contains("http://")
+                || val.contains("https://")
+                || val.contains("file://")
+                || val.contains("data:")
+                || val.contains("javascript:")
+            {
+                return Err("Inline SVG cannot reference external URLs or scripts.".into());
+            }
+        }
     }
     Ok(())
 }
@@ -1291,6 +1550,147 @@ mod tests {
         assert!(motion_store.video_path(&clip).is_file());
         assert!(motion_store.poster_path(&clip).is_file());
         assert!(motion_store.preview_path(&clip).is_file());
+    }
+
+    #[test]
+    fn vector_shapes_and_sanitized_inline_svg_animate_and_reject_unsafe_markup() {
+        // Unsafe inline SVGs are rejected at validation time.
+        for bad_svg in [
+            "<svg viewBox='0 0 64 64'><script>alert(1)</script></svg>",
+            "<svg viewBox='0 0 64 64'><image href='https://example.com/a.png' width='10' height='10'/></svg>",
+            "<svg viewBox='0 0 64 64'><rect onclick='evil()' width='10' height='10'/></svg>",
+            "<svg viewBox='0 0 64 64'><a href='javascript:alert(1)'><rect width='10' height='10'/></a></svg>",
+            "<not-svg/>",
+            "",
+        ] {
+            let spec: MotionSpec = serde_json::from_value(json!({
+                "width": 320,
+                "height": 180,
+                "scenes": [{
+                    "duration_ms": 1000,
+                    "shapes": [{ "kind": "svg", "svg": bad_svg }]
+                }]
+            }))
+            .unwrap();
+            assert!(spec.validate(0).is_err(), "Expected rejection for SVG: {bad_svg}");
+        }
+
+        // Render animated vector primitives + bespoke inline SVG padlock icon (shape-only + text scene).
+        let dir = tempfile::tempdir().unwrap();
+        let motion_store = Store(dir.path().join("motion"));
+        let job = Job {
+            store: motion_store.clone(),
+            image_store: ImageStore::new(dir.path().join("images")),
+            images: vec![],
+        };
+        let lock_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+            <rect x="14" y="28" width="36" height="26" rx="6" fill="#7C3AED"/>
+            <path d="M22 28 V20 A10 10 0 0 1 42 20 V28" fill="none" stroke="#22D3EE" stroke-width="5" stroke-linecap="round"/>
+            <circle cx="32" cy="41" r="4" fill="#F4F4F5"/>
+        </svg>"##;
+
+        let spec: MotionSpec = serde_json::from_value(json!({
+            "width": 320,
+            "height": 180,
+            "fps": 10,
+            "format": "gif",
+            "theme": "dark_tech",
+            "scenes": [
+                {
+                    "duration_ms": 1200,
+                    "text_position": "bottom",
+                    "title": "Data Terkunci",
+                    "highlight": "Terkunci",
+                    "shapes": [
+                        {
+                            "kind": "ring",
+                            "x": 0.5,
+                            "y": 0.32,
+                            "width": 0.28,
+                            "opacity": 0.25,
+                            "loop_motion": "pulse"
+                        },
+                        {
+                            "kind": "spark",
+                            "x": 0.84,
+                            "y": 0.24,
+                            "width": 0.11,
+                            "color": "#22D3EE",
+                            "loop_motion": "spin"
+                        },
+                        {
+                            "kind": "svg",
+                            "x": 0.5,
+                            "y": 0.32,
+                            "width": 0.20,
+                            "height": 0.34,
+                            "svg": lock_svg,
+                            "from_y": 0.15,
+                            "from_scale": 0.5,
+                            "to_scale": 1.0,
+                            "from_rotation": -18.0,
+                            "rotation": 0.0,
+                            "loop_motion": "float",
+                            "glow": true,
+                            "layer": "above_text"
+                        },
+                        {
+                            "kind": "arrow",
+                            "x": 0.22,
+                            "y": 0.32,
+                            "width": 0.16,
+                            "from_x": 0.10,
+                            "rotation": 0.0,
+                            "delay_ms": 150
+                        }
+                    ]
+                },
+                {
+                    "duration_ms": 1000,
+                    "shapes": [
+                        { "kind": "bar", "x": 0.30, "y": 0.62, "width": 0.09, "height": 0.25, "delay_ms": 0 },
+                        { "kind": "bar", "x": 0.50, "y": 0.54, "width": 0.09, "height": 0.42, "color": "#22D3EE", "delay_ms": 140 },
+                        { "kind": "bar", "x": 0.70, "y": 0.46, "width": 0.09, "height": 0.56, "delay_ms": 280 },
+                        { "kind": "rounded_rect", "x": 0.15, "y": 0.22, "width": 0.10, "height": 0.10, "loop_motion": "orbit" },
+                        { "kind": "circle", "x": 0.85, "y": 0.22, "width": 0.07, "stroke_color": "#F4F4F5", "stroke_width": 2.0 },
+                        { "kind": "line", "x": 0.50, "y": 0.80, "width": 0.55, "stroke_width": 3.0 }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let clip = job
+            .render(spec, &cancel, &|_| {})
+            .unwrap()
+            .keep(&motion_store)
+            .unwrap();
+        assert_eq!(clip.duration_ms, 2200);
+
+        let frames = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(
+            fs::File::open(motion_store.video_path(&clip)).unwrap(),
+        ))
+        .unwrap()
+        .into_frames()
+        .collect_frames()
+        .unwrap();
+        assert_eq!(frames.len(), 22);
+
+        // Verify shape-only scene 2 visibly animates as bars grow and shapes orbit.
+        let s2_early = frames[13].buffer().as_raw();
+        let s2_late = frames[19].buffer().as_raw();
+        let changed = s2_early
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(s2_late.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed > 150,
+            "Expected animated vector shapes to visibly change across scene 2 (changed: {changed})"
+        );
     }
 
     #[test]

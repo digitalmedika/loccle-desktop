@@ -4146,6 +4146,7 @@ dependencies = [
  "muxide",
  "openh264",
  "reqwest",
+ "resvg",
  "roxmltree 0.21.2",
  "serde",
  "serde_json",
