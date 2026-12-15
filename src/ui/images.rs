@@ -280,15 +280,7 @@ impl Desktop {
                         "{transfer} {} · {}",
                         provider.destination(),
                         provider.model()
-                    )))
-                    .when(provider.destination().starts_with("http://"), |panel| {
-                        panel.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xac3640))
-                                .child("This HTTP connection is unencrypted."),
-                        )
-                    });
+                    )));
             }
             Err(error) => {
                 controls = controls.child(div().text_xs().text_color(rgb(MUTED)).child(*error));

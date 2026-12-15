@@ -1458,7 +1458,7 @@ impl Desktop {
         row()
             .gap_1()
             .px_2()
-            .py_1()
+            .py(px(1.))
             .rounded_md()
             .when(active, |el| el.bg(rgb(PALE)).text_color(rgb(ACCENT)))
             .when(!active, |el| el.hover(|el| el.bg(rgb(0xeeeef3))))
@@ -1469,7 +1469,7 @@ impl Desktop {
                     .min_w_0()
                     .cursor_pointer()
                     .px_1()
-                    .py_1()
+                    .py(px(4.))
                     .child(icon(
                         "message-circle",
                         if active { ACCENT } else { MUTED },
@@ -1487,7 +1487,7 @@ impl Desktop {
                         .id(("delete-chat", id))
                         .cursor_pointer()
                         .flex_none()
-                        .p_1()
+                        .p(px(3.))
                         .rounded_sm()
                         .hover(|h| h.bg(rgb(0xfde8ea)))
                         .child(icon("trash", MUTED, 14.))
@@ -1514,8 +1514,8 @@ impl Desktop {
         let section = |name: &'static str| {
             div()
                 .px_3()
-                .mt_5()
-                .mb_1()
+                .mt_3()
+                .mb(px(2.))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(MUTED))
@@ -1525,7 +1525,7 @@ impl Desktop {
             .id("sidebar")
             .overflow_y_scroll()
             .flex_1()
-            .gap_1()
+            .gap(px(2.))
             .child(section("CHAT"));
         for (i, chat) in self.chats.iter().enumerate().rev() {
             if chat.project.is_none() && matches(chat) {
@@ -1538,7 +1538,7 @@ impl Desktop {
                 .cursor_pointer()
                 .rounded_md()
                 .px_3()
-                .py_2()
+                .py(px(5.))
                 .hover(|e| e.bg(rgb(PALE)))
                 .child(icon("folder-plus", ACCENT, 16.))
                 .child("Add Folder")
@@ -1562,7 +1562,7 @@ impl Desktop {
                     .cursor_pointer()
                     .rounded_md()
                     .px_3()
-                    .py_2()
+                    .py(px(5.))
                     .hover(|el| el.bg(rgb(PALE)))
                     .child(icon("folder", MUTED, 16.))
                     .child(
@@ -1599,7 +1599,7 @@ impl Desktop {
             .child(
                 row()
                     .px_3()
-                    .py_3()
+                    .py_2()
                     .text_xl()
                     .font_weight(FontWeight::BOLD)
                     .child(brand_logo(26.))
@@ -1609,11 +1609,11 @@ impl Desktop {
                 row()
                     .id("new-chat")
                     .cursor_pointer()
-                    .mt_3()
+                    .mt_2()
                     .bg(gpui_kit::white())
                     .rounded_lg()
                     .px_3()
-                    .py_2()
+                    .py(px(6.))
                     .border_1()
                     .border_color(rgb(LINE))
                     .hover(|el| el.border_color(rgb(ACCENT)))
@@ -1623,7 +1623,7 @@ impl Desktop {
             )
             .child(
                 div()
-                    .mt_3()
+                    .mt_2()
                     .child(Input::new(&self.search).aria_label("Search conversations")),
             )
             .child(list.when(
