@@ -17,7 +17,8 @@ pub(super) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub const MAX_MOTION_IMAGES: usize = 8;
 const MIN_DIMENSION: u32 = 64;
 const MAX_WIDTH: u32 = 1920;
-const MAX_HEIGHT: u32 = 1080;
+const MAX_HEIGHT: u32 = 1920;
+const MAX_PIXELS: u64 = 1920 * 1080;
 const MIN_FPS: u32 = 1;
 const MAX_FPS: u32 = 30;
 const MIN_SCENE_MS: u32 = 200;
@@ -26,6 +27,7 @@ const MIN_TOTAL_MS: u32 = 500;
 const MAX_TOTAL_MS: u32 = 60_000;
 const MAX_SCENES: usize = 12;
 const MAX_OVERLAYS: usize = 16;
+const MAX_BULLETS: usize = 5;
 const MAX_FRAMES: u32 = 1800;
 const MAX_TEXT_CHARS: usize = 240;
 pub(super) const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -121,6 +123,8 @@ pub enum Transition {
     Fade,
     SlideLeft,
     SlideUp,
+    ScaleThrough,
+    Wipe,
 }
 
 impl Transition {
@@ -130,8 +134,97 @@ impl Transition {
             Self::Fade => "fade",
             Self::SlideLeft => "slide left",
             Self::SlideUp => "slide up",
+            Self::ScaleThrough => "scale through",
+            Self::Wipe => "wipe",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionTheme {
+    #[default]
+    DarkTech,
+    WarmEditorial,
+    WarmPremium,
+    CleanLight,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ThemePalette {
+    pub bg: [u8; 4],
+    pub bg_end: [u8; 4],
+    pub surface: [u8; 4],
+    pub surface_border: [u8; 4],
+    pub hero: [u8; 4],
+    pub accent: [u8; 4],
+    pub text: [u8; 4],
+    pub muted: [u8; 4],
+    pub dark: bool,
+}
+
+impl MotionTheme {
+    pub(super) fn palette(self) -> ThemePalette {
+        match self {
+            Self::DarkTech => ThemePalette {
+                bg: [10, 10, 15, 255],
+                bg_end: [17, 19, 38, 255],
+                surface: [22, 25, 42, 218],
+                surface_border: [255, 255, 255, 28],
+                hero: [124, 58, 237, 255],
+                accent: [34, 211, 238, 255],
+                text: [244, 244, 245, 255],
+                muted: [161, 161, 170, 255],
+                dark: true,
+            },
+            Self::WarmEditorial => ThemePalette {
+                bg: [250, 247, 242, 255],
+                bg_end: [241, 234, 224, 255],
+                surface: [255, 255, 255, 228],
+                surface_border: [31, 30, 27, 26],
+                hero: [217, 119, 87, 255],
+                accent: [180, 83, 9, 255],
+                text: [31, 30, 27, 255],
+                muted: [87, 83, 78, 255],
+                dark: false,
+            },
+            Self::WarmPremium => ThemePalette {
+                bg: [26, 18, 11, 255],
+                bg_end: [43, 29, 18, 255],
+                surface: [44, 31, 20, 220],
+                surface_border: [244, 233, 218, 30],
+                hero: [232, 163, 61, 255],
+                accent: [244, 233, 218, 255],
+                text: [244, 233, 218, 255],
+                muted: [199, 184, 165, 255],
+                dark: true,
+            },
+            Self::CleanLight => ThemePalette {
+                bg: [247, 245, 242, 255],
+                bg_end: [236, 233, 228, 255],
+                surface: [255, 255, 255, 232],
+                surface_border: [26, 26, 26, 24],
+                hero: [37, 99, 235, 255],
+                accent: [14, 165, 233, 255],
+                text: [26, 26, 26, 255],
+                muted: [82, 82, 91, 255],
+                dark: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CounterSpec {
+    #[serde(default)]
+    pub from: f64,
+    pub to: f64,
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+    #[serde(default)]
+    pub decimals: u8,
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +234,19 @@ pub enum CameraMotion {
     None,
     ZoomIn,
     ZoomOut,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnimation {
+    #[default]
+    SlideUp,
+    SlideLeft,
+    Pop,
+    Typewriter,
+    WordReveal,
+    Fade,
+    None,
 }
 
 fn default_width() -> u32 {
@@ -161,7 +267,11 @@ pub struct MotionSpec {
     pub fps: Option<u32>,
     #[serde(default)]
     pub format: VideoFormat,
+    pub theme: Option<MotionTheme>,
     pub background: Option<String>,
+    pub accent_color: Option<String>,
+    pub show_progress_bar: Option<bool>,
+    pub film_look: Option<bool>,
     pub scenes: Vec<Scene>,
     #[serde(default)]
     pub overlays: Vec<TextOverlay>,
@@ -175,10 +285,19 @@ pub struct Scene {
     #[serde(default)]
     pub fit: ImageFit,
     pub background: Option<String>,
+    pub background_end: Option<String>,
+    pub accent_color: Option<String>,
+    pub kicker: Option<String>,
     pub title: Option<String>,
+    pub highlight: Option<String>,
     pub subtitle: Option<String>,
+    #[serde(default)]
+    pub bullets: Vec<String>,
+    pub counter: Option<CounterSpec>,
     pub text_position: Option<TextPosition>,
     pub text_color: Option<String>,
+    #[serde(default)]
+    pub text_animation: TextAnimation,
     #[serde(default)]
     pub transition: Transition,
     pub transition_ms: Option<u32>,
@@ -197,6 +316,8 @@ pub struct TextOverlay {
     pub font_size: Option<u32>,
     pub color: Option<String>,
     pub fade_ms: Option<u32>,
+    #[serde(default)]
+    pub animation: TextAnimation,
 }
 
 pub(super) struct ValidatedSpec {
@@ -204,7 +325,11 @@ pub(super) struct ValidatedSpec {
     pub fps: u32,
     pub total_duration_ms: u32,
     pub total_frames: u32,
+    pub palette: ThemePalette,
     pub default_bg: [u8; 4],
+    pub default_accent: Option<[u8; 4]>,
+    pub show_progress_bar: bool,
+    pub film_look: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -411,6 +536,65 @@ impl Job {
         config.system_prompt = Some(format!("{instructions}\n\n{inventory}"));
         config.max_iterations = Some(12);
 
+        let counter_schema = json!({
+            "type": "object",
+            "required": ["to"],
+            "additionalProperties": false,
+            "description": "Optional animated numeric KPI counter (omit when no metric is shown)",
+            "properties": {
+                "from": { "type": "number" },
+                "to": { "type": "number" },
+                "prefix": { "type": "string" },
+                "suffix": { "type": "string" },
+                "decimals": { "type": "integer", "minimum": 0, "maximum": 3 },
+                "label": { "type": "string" }
+            }
+        });
+        let scene_schema = json!({
+            "type": "object",
+            "required": ["duration_ms"],
+            "additionalProperties": false,
+            "properties": {
+                "duration_ms": { "type": "integer", "minimum": MIN_SCENE_MS, "maximum": MAX_SCENE_MS },
+                "image": { "type": "string", "description": "Optional host-provided asset ID such as img-1. Omit or leave empty for text-only scenes." },
+                "fit": { "type": "string", "enum": ["contain", "cover"] },
+                "background": { "type": "string", "description": "Optional scene background primary color in #RRGGBB" },
+                "background_end": { "type": "string", "description": "Optional secondary gradient color in #RRGGBB for rich animated backgrounds" },
+                "accent_color": { "type": "string", "description": "Optional per-scene hero/accent color in #RRGGBB" },
+                "kicker": { "type": "string", "description": "Short uppercase eyebrow/badge pill above the title (e.g. 'STEP 01', 'KEY FACT')" },
+                "title": { "type": "string" },
+                "highlight": { "type": "string", "description": "Single hero keyword or short phrase inside title to emphasize with an animated glowing hero pill" },
+                "subtitle": { "type": "string" },
+                "bullets": {
+                    "type": "array",
+                    "maxItems": MAX_BULLETS,
+                    "items": { "type": "string" },
+                    "description": "Up to 5 concise points rendered as staggered spring-animated cards"
+                },
+                "counter": counter_schema,
+                "text_position": { "type": "string", "enum": ["top", "center", "bottom"] },
+                "text_color": { "type": "string", "description": "Optional text color override in #RRGGBB" },
+                "text_animation": { "type": "string", "enum": ["slide_up", "slide_left", "pop", "typewriter", "word_reveal", "fade", "none"], "description": "Kinetic animation style for title (default: slide_up)" },
+                "transition": { "type": "string", "enum": ["none", "fade", "slide_left", "slide_up", "scale_through", "wipe"] },
+                "transition_ms": { "type": "integer", "minimum": 0, "maximum": 2000 },
+                "motion": { "type": "string", "enum": ["none", "zoom_in", "zoom_out"] }
+            }
+        });
+        let overlay_schema = json!({
+            "type": "object",
+            "required": ["text", "start_ms", "end_ms"],
+            "additionalProperties": false,
+            "properties": {
+                "text": { "type": "string" },
+                "start_ms": { "type": "integer", "minimum": 0, "maximum": MAX_TOTAL_MS },
+                "end_ms": { "type": "integer", "minimum": 1, "maximum": MAX_TOTAL_MS },
+                "position": { "type": "string", "enum": ["top", "center", "bottom"] },
+                "font_size": { "type": "integer", "minimum": 12, "maximum": 160 },
+                "color": { "type": "string", "description": "Text color in #RRGGBB" },
+                "fade_ms": { "type": "integer", "minimum": 0, "maximum": 2000 },
+                "animation": { "type": "string", "enum": ["slide_up", "slide_left", "pop", "typewriter", "word_reveal", "fade", "none"], "description": "Overlay entrance animation style (default: slide_up)" }
+            }
+        });
         let schema = json!({
             "type": "object",
             "required": ["scenes"],
@@ -420,47 +604,21 @@ impl Job {
                 "height": { "type": "integer", "minimum": MIN_DIMENSION, "maximum": MAX_HEIGHT },
                 "fps": { "type": "integer", "minimum": MIN_FPS, "maximum": MAX_FPS },
                 "format": { "type": "string", "enum": ["mp4", "gif"] },
-                "background": { "type": "string", "description": "Canvas background color in #RRGGBB" },
+                "theme": { "type": "string", "enum": ["dark_tech", "warm_editorial", "warm_premium", "clean_light"], "description": "Cohesive 60/30/10 visual theme preset (base, surface, hero color, secondary accent, and text colors)" },
+                "background": { "type": "string", "description": "Optional global background override in #RRGGBB" },
+                "accent_color": { "type": "string", "description": "Optional global hero/accent color override in #RRGGBB" },
+                "show_progress_bar": { "type": "boolean", "description": "Show a thin animated timeline progress bar along the bottom edge (defaults to true for text-only videos)" },
+                "film_look": { "type": "boolean", "description": "Apply 5-layer finishing stack (subtle color grade, procedural film grain, and vignette; defaults to true for text-only videos)" },
                 "scenes": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_SCENES,
-                    "items": {
-                        "type": "object",
-                        "required": ["duration_ms"],
-                        "additionalProperties": false,
-                        "properties": {
-                            "duration_ms": { "type": "integer", "minimum": MIN_SCENE_MS, "maximum": MAX_SCENE_MS },
-                            "image": { "type": "string", "description": "Host-provided asset ID such as img-1" },
-                            "fit": { "type": "string", "enum": ["contain", "cover"] },
-                            "background": { "type": "string", "description": "Scene background in #RRGGBB" },
-                            "title": { "type": "string" },
-                            "subtitle": { "type": "string" },
-                            "text_position": { "type": "string", "enum": ["top", "center", "bottom"] },
-                            "text_color": { "type": "string", "description": "Text color in #RRGGBB" },
-                            "transition": { "type": "string", "enum": ["none", "fade", "slide_left", "slide_up"] },
-                            "transition_ms": { "type": "integer", "minimum": 0, "maximum": 2000 },
-                            "motion": { "type": "string", "enum": ["none", "zoom_in", "zoom_out"] }
-                        }
-                    }
+                    "items": scene_schema
                 },
                 "overlays": {
                     "type": "array",
                     "maxItems": MAX_OVERLAYS,
-                    "items": {
-                        "type": "object",
-                        "required": ["text", "start_ms", "end_ms"],
-                        "additionalProperties": false,
-                        "properties": {
-                            "text": { "type": "string" },
-                            "start_ms": { "type": "integer", "minimum": 0, "maximum": MAX_TOTAL_MS },
-                            "end_ms": { "type": "integer", "minimum": 1, "maximum": MAX_TOTAL_MS },
-                            "position": { "type": "string", "enum": ["top", "center", "bottom"] },
-                            "font_size": { "type": "integer", "minimum": 12, "maximum": 160 },
-                            "color": { "type": "string", "description": "Text color in #RRGGBB" },
-                            "fade_ms": { "type": "integer", "minimum": 0, "maximum": 2000 }
-                        }
-                    }
+                    "items": overlay_schema
                 }
             }
         });
@@ -506,14 +664,15 @@ impl Job {
 }
 
 impl MotionSpec {
-    pub(super) fn validate(self, image_count: usize) -> Result<ValidatedSpec, BoxError> {
+    pub(super) fn validate(mut self, image_count: usize) -> Result<ValidatedSpec, BoxError> {
         if self.width < MIN_DIMENSION
             || self.width > MAX_WIDTH
             || self.height < MIN_DIMENSION
             || self.height > MAX_HEIGHT
+            || u64::from(self.width) * u64::from(self.height) > MAX_PIXELS
         {
             return Err(format!(
-                "Use dimensions between {MIN_DIMENSION}×{MIN_DIMENSION} and {MAX_WIDTH}×{MAX_HEIGHT}."
+                "Use dimensions between {MIN_DIMENSION}×{MIN_DIMENSION} and 1920×1080 (or vertical up to 1080×1920)."
             )
             .into());
         }
@@ -533,15 +692,23 @@ impl MotionSpec {
             return Err(format!("Provide at most {MAX_OVERLAYS} text overlays.").into());
         }
 
+        let palette = self.theme.unwrap_or_default().palette();
+        self.background = normalize_optional_string(self.background);
+        self.accent_color = normalize_optional_string(self.accent_color);
         let default_bg = self
             .background
             .as_deref()
             .map(parse_color)
             .transpose()?
-            .unwrap_or([17, 19, 26, 255]);
+            .unwrap_or(palette.bg);
+        let default_accent = self
+            .accent_color
+            .as_deref()
+            .map(parse_color)
+            .transpose()?;
 
         let mut total_duration_ms = 0u32;
-        for scene in &self.scenes {
+        for scene in &mut self.scenes {
             if !(MIN_SCENE_MS..=MAX_SCENE_MS).contains(&scene.duration_ms) {
                 return Err(format!(
                     "Each scene duration must be between {MIN_SCENE_MS} ms and {MAX_SCENE_MS} ms."
@@ -550,9 +717,62 @@ impl MotionSpec {
             }
             total_duration_ms = total_duration_ms.saturating_add(scene.duration_ms);
 
+            scene.image = normalize_optional_string(scene.image.take());
+            scene.background = normalize_optional_string(scene.background.take());
+            scene.background_end = normalize_optional_string(scene.background_end.take());
+            scene.accent_color = normalize_optional_string(scene.accent_color.take());
+            scene.kicker = normalize_optional_string(scene.kicker.take());
+            scene.title = normalize_optional_string(scene.title.take());
+            scene.highlight = normalize_optional_string(scene.highlight.take());
+            scene.subtitle = normalize_optional_string(scene.subtitle.take());
+            scene.text_color = normalize_optional_string(scene.text_color.take());
+            scene.bullets = scene
+                .bullets
+                .drain(..)
+                .filter_map(|item| {
+                    let trimmed = item.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .collect();
+            if scene.bullets.len() > MAX_BULLETS {
+                return Err(format!("Provide at most {MAX_BULLETS} bullets per scene.").into());
+            }
+
+            if let Some(counter) = scene.counter.as_mut() {
+                counter.prefix = normalize_optional_string(counter.prefix.take());
+                counter.suffix = normalize_optional_string(counter.suffix.take());
+                counter.label = normalize_optional_string(counter.label.take());
+                if !counter.from.is_finite() || !counter.to.is_finite() {
+                    return Err("Counter values must be finite numbers.".into());
+                }
+                if counter.decimals > 3 {
+                    return Err("Counter decimals cannot exceed 3.".into());
+                }
+                if let Some(prefix) = counter.prefix.as_deref() {
+                    validate_text(prefix)?;
+                }
+                if let Some(suffix) = counter.suffix.as_deref() {
+                    validate_text(suffix)?;
+                }
+                if let Some(label) = counter.label.as_deref() {
+                    validate_text(label)?;
+                }
+                if counter.from == 0.0
+                    && counter.to == 0.0
+                    && counter.prefix.is_none()
+                    && counter.suffix.is_none()
+                    && counter.label.is_none()
+                {
+                    scene.counter = None;
+                }
+            }
+
             if let Some(asset_id) = scene.image.as_deref() {
                 let Some(idx) = parse_asset_id(asset_id) else {
-                    return Err(format!("Invalid image asset ID '{asset_id}'.").into());
+                    return Err(format!(
+                        "Invalid image asset ID '{asset_id}'. Omit 'image' (or leave it empty) for text-only scenes, or use an attached asset ID such as 'img-1'."
+                    )
+                    .into());
                 };
                 if idx >= image_count {
                     return Err(format!(
@@ -564,14 +784,29 @@ impl MotionSpec {
             if let Some(bg) = scene.background.as_deref() {
                 parse_color(bg)?;
             }
+            if let Some(bg_end) = scene.background_end.as_deref() {
+                parse_color(bg_end)?;
+            }
+            if let Some(accent) = scene.accent_color.as_deref() {
+                parse_color(accent)?;
+            }
             if let Some(color) = scene.text_color.as_deref() {
                 parse_color(color)?;
+            }
+            if let Some(kicker) = scene.kicker.as_deref() {
+                validate_text(kicker)?;
             }
             if let Some(title) = scene.title.as_deref() {
                 validate_text(title)?;
             }
+            if let Some(highlight) = scene.highlight.as_deref() {
+                validate_text(highlight)?;
+            }
             if let Some(subtitle) = scene.subtitle.as_deref() {
                 validate_text(subtitle)?;
+            }
+            for bullet in &scene.bullets {
+                validate_text(bullet)?;
             }
             if let Some(tms) = scene.transition_ms
                 && tms > 2000
@@ -587,7 +822,7 @@ impl MotionSpec {
             .into());
         }
 
-        for overlay in &self.overlays {
+        for overlay in &mut self.overlays {
             let trimmed = overlay.text.trim();
             if trimmed.is_empty() {
                 return Err("Overlay text cannot be empty.".into());
@@ -604,6 +839,7 @@ impl MotionSpec {
             {
                 return Err("Overlay font_size must be between 12 and 160.".into());
             }
+            overlay.color = normalize_optional_string(overlay.color.take());
             if let Some(color) = overlay.color.as_deref() {
                 parse_color(color)?;
             }
@@ -619,14 +855,29 @@ impl MotionSpec {
             return Err(format!("Clip frame count must be between 1 and {MAX_FRAMES}.").into());
         }
 
+        let has_text_only_scene = self.scenes.iter().any(|scene| scene.image.is_none());
+        let show_progress_bar = self.show_progress_bar.unwrap_or(has_text_only_scene);
+        let film_look = self.film_look.unwrap_or(has_text_only_scene);
+
         Ok(ValidatedSpec {
             spec: self,
             fps,
             total_duration_ms,
             total_frames,
+            palette,
             default_bg,
+            default_accent,
+            show_progress_bar,
+            film_look,
         })
     }
+}
+
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
 }
 
 pub(super) fn parse_asset_id(value: &str) -> Option<usize> {
@@ -749,6 +1000,297 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_overlay.validate(0).is_err());
+
+        // Empty optional string fields normalize to None for text-only scenes
+        let empty_optionals: MotionSpec = serde_json::from_value(json!({
+            "width": 320,
+            "height": 180,
+            "background": "   ",
+            "scenes": [{
+                "duration_ms": 1000,
+                "image": "",
+                "background": "",
+                "title": "Text Only",
+                "subtitle": "   ",
+                "text_color": ""
+            }],
+            "overlays": [{
+                "text": "Caption",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "color": " "
+            }]
+        }))
+        .unwrap();
+        let checked_empty = empty_optionals.validate(0).unwrap();
+        assert_eq!(checked_empty.spec.background, None);
+        assert_eq!(checked_empty.spec.scenes[0].image, None);
+        assert_eq!(checked_empty.spec.scenes[0].background, None);
+        assert_eq!(checked_empty.spec.scenes[0].title.as_deref(), Some("Text Only"));
+        assert_eq!(checked_empty.spec.scenes[0].subtitle, None);
+        assert_eq!(checked_empty.spec.scenes[0].text_color, None);
+        assert_eq!(checked_empty.spec.overlays[0].color, None);
+    }
+
+    #[test]
+    fn text_only_scenes_with_empty_image_string_render_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let motion_store = Store(dir.path().join("motion"));
+        let job = Job {
+            store: motion_store.clone(),
+            image_store: ImageStore::new(dir.path().join("images")),
+            images: vec![],
+        };
+        let spec: MotionSpec = serde_json::from_value(json!({
+            "width": 320,
+            "height": 180,
+            "fps": 12,
+            "format": "mp4",
+            "background": "#101827",
+            "scenes": [
+                {
+                    "duration_ms": 1000,
+                    "image": "",
+                    "background": "#101827",
+                    "title": "Apa itu ransomware?",
+                    "subtitle": "Kenali ancamannya.",
+                    "text_position": "center",
+                    "text_color": "#F8FAFC",
+                    "transition": "fade",
+                    "transition_ms": 300
+                },
+                {
+                    "duration_ms": 1000,
+                    "image": "   ",
+                    "background": "#312052",
+                    "title": "Lindungi datamu",
+                    "transition": "slide_left",
+                    "transition_ms": 300
+                }
+            ]
+        }))
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let clip = job
+            .render(spec, &cancel, &|_| {})
+            .unwrap()
+            .keep(&motion_store)
+            .unwrap();
+        assert_eq!(clip.duration_ms, 2000);
+        assert!(clip.scenes.iter().all(|s| s.image.is_none()));
+        assert!(motion_store.video_path(&clip).is_file());
+        assert!(motion_store.poster_path(&clip).is_file());
+        assert!(motion_store.preview_path(&clip).is_file());
+    }
+
+    #[test]
+    fn kinetic_text_animations_produce_distinct_animated_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let motion_store = Store(dir.path().join("motion"));
+        let job = Job {
+            store: motion_store.clone(),
+            image_store: ImageStore::new(dir.path().join("images")),
+            images: vec![],
+        };
+        let spec: MotionSpec = serde_json::from_value(json!({
+            "width": 320,
+            "height": 180,
+            "fps": 10,
+            "format": "gif",
+            "accent_color": "#38BDF8",
+            "show_progress_bar": true,
+            "scenes": [
+                {
+                    "duration_ms": 1200,
+                    "background": "#0F172A",
+                    "background_end": "#1E1B4B",
+                    "title": "Apa itu ransomware?",
+                    "subtitle": "Ancaman enkripsi data.",
+                    "text_animation": "typewriter",
+                    "motion": "zoom_in"
+                },
+                {
+                    "duration_ms": 1200,
+                    "background": "#1E1B4B",
+                    "accent_color": "#F472B6",
+                    "title": "Lindungi file penting",
+                    "subtitle": "Backup rutin secara offline.",
+                    "text_animation": "word_reveal",
+                    "transition": "fade",
+                    "transition_ms": 200
+                },
+                {
+                    "duration_ms": 1000,
+                    "background": "#134E4A",
+                    "title": "Tetap waspada!",
+                    "text_animation": "pop",
+                    "transition": "slide_up",
+                    "transition_ms": 200
+                }
+            ],
+            "overlays": [
+                {
+                    "text": "Tips Keamanan",
+                    "start_ms": 1200,
+                    "end_ms": 3400,
+                    "position": "top",
+                    "animation": "slide_left"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let clip = job
+            .render(spec, &cancel, &|_| {})
+            .unwrap()
+            .keep(&motion_store)
+            .unwrap();
+        assert_eq!(clip.duration_ms, 3400);
+
+        let frames = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(
+            fs::File::open(motion_store.video_path(&clip)).unwrap(),
+        ))
+        .unwrap()
+        .into_frames()
+        .collect_frames()
+        .unwrap();
+        assert_eq!(frames.len(), 34);
+
+        // Verify frames inside scene 1 (typewriter) actively animate from early to mid scene.
+        let early = frames[1].buffer().as_raw();
+        let mid = frames[6].buffer().as_raw();
+        let late = frames[10].buffer().as_raw();
+        let diff_early_mid = early
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(mid.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let diff_mid_late = mid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(late.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_early_mid > 200,
+            "Expected visible kinetic animation during typewriter reveal (changed pixels: {diff_early_mid})"
+        );
+        assert!(
+            diff_mid_late > 50,
+            "Expected ongoing animation during scene progression (changed pixels: {diff_mid_late})"
+        );
+    }
+
+    #[test]
+    fn studio_components_theme_highlight_counter_bullets_and_transitions_render_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let motion_store = Store(dir.path().join("motion"));
+        let job = Job {
+            store: motion_store.clone(),
+            image_store: ImageStore::new(dir.path().join("images")),
+            images: vec![],
+        };
+
+        // Validate vertical 9:16 portrait bounds and reject oversized square 1920x1920.
+        let vertical_ok: MotionSpec = serde_json::from_value(json!({
+            "width": 1080,
+            "height": 1920,
+            "scenes": [{ "duration_ms": 1000 }]
+        }))
+        .unwrap();
+        assert!(vertical_ok.validate(0).is_ok());
+
+        let too_many_pixels: MotionSpec = serde_json::from_value(json!({
+            "width": 1920,
+            "height": 1920,
+            "scenes": [{ "duration_ms": 1000 }]
+        }))
+        .unwrap();
+        assert!(too_many_pixels.validate(0).is_err());
+
+        // Render studio-style 4-scene explainer exercising theme, kicker, highlight pill,
+        // animated counter, staggered bullet cards, scale_through & wipe transitions, and 5-layer film look.
+        let spec: MotionSpec = serde_json::from_value(json!({
+            "width": 480,
+            "height": 270,
+            "fps": 12,
+            "format": "mp4",
+            "theme": "dark_tech",
+            "film_look": true,
+            "show_progress_bar": true,
+            "scenes": [
+                {
+                    "duration_ms": 1200,
+                    "kicker": "ANCAMAN SIBER",
+                    "title": "Apa itu Ransomware?",
+                    "highlight": "Ransomware",
+                    "subtitle": "Malware yang menyandera file penting.",
+                    "text_animation": "pop",
+                    "motion": "zoom_in"
+                },
+                {
+                    "duration_ms": 1200,
+                    "kicker": "FAKTA KUNCI",
+                    "title": "Serangan dimulai dari email",
+                    "highlight": "email",
+                    "counter": {
+                        "from": 0,
+                        "to": 94,
+                        "suffix": "%",
+                        "decimals": 0,
+                        "label": "kasus berawal dari phishing"
+                    },
+                    "text_animation": "word_reveal",
+                    "transition": "scale_through",
+                    "transition_ms": 300
+                },
+                {
+                    "duration_ms": 1400,
+                    "kicker": "PERLINDUNGAN",
+                    "title": "Tiga langkah wajib",
+                    "highlight": "wajib",
+                    "bullets": [
+                        "Simpan backup offline rutin",
+                        "Perbarui sistem & aplikasi",
+                        "Verifikasi lampiran mencurigakan"
+                    ],
+                    "text_animation": "slide_up",
+                    "transition": "wipe",
+                    "transition_ms": 300
+                },
+                {
+                    "duration_ms": 1000,
+                    "kicker": "",
+                    "title": "Lindungi datamu hari ini",
+                    "highlight": "Lindungi",
+                    "bullets": ["", "   "],
+                    "counter": { "from": 0, "to": 0, "prefix": "", "suffix": "", "label": "" },
+                    "text_animation": "slide_left",
+                    "transition": "fade",
+                    "transition_ms": 250
+                }
+            ]
+        }))
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let clip = job
+            .render(spec, &cancel, &|_| {})
+            .unwrap()
+            .keep(&motion_store)
+            .unwrap();
+        assert_eq!(clip.duration_ms, 4800);
+        assert_eq!(clip.scenes.len(), 4);
+        assert_eq!(clip.scenes[1].transition, "scale through");
+        assert_eq!(clip.scenes[2].transition, "wipe");
+        assert!(motion_store.video_path(&clip).is_file());
+        assert!(motion_store.poster_path(&clip).is_file());
+        assert!(motion_store.preview_path(&clip).is_file());
     }
 
     #[test]
