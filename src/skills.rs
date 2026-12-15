@@ -1,22 +1,24 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Skill {
     #[default]
     General,
     EditImage,
     GenerateImage,
     AiImageEdit,
+    Motion,
     Excel,
     Word,
 }
 
 impl Skill {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::EditImage,
         Self::GenerateImage,
         Self::AiImageEdit,
+        Self::Motion,
         Self::Excel,
         Self::Word,
     ];
@@ -39,6 +41,7 @@ impl Skill {
             Self::EditImage => "Edit Image",
             Self::GenerateImage => "Generate Image",
             Self::AiImageEdit => "AI Edit",
+            Self::Motion => "Motion",
             Self::Excel => "Excel",
             Self::Word => "Word",
         }
@@ -51,4 +54,9 @@ pub fn image_instructions() -> Result<String, String> {
         "edit-image",
     )
     .map(|skill| skill.instructions)
+}
+
+pub fn motion_instructions() -> Result<String, String> {
+    loccle::core::parse_agent_skill_markdown(include_str!("../skills/motion/SKILL.md"), "motion")
+        .map(|skill| skill.instructions)
 }

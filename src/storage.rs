@@ -45,6 +45,10 @@ impl Storage {
         crate::office::Store(self.directory.join("office"))
     }
 
+    pub fn motion(&self) -> crate::motion::Store {
+        crate::motion::Store(self.directory.join("motion"))
+    }
+
     pub fn artifacts(&self) -> crate::artifacts::ImageStore {
         crate::artifacts::ImageStore::new(self.directory.join("artifacts"))
     }

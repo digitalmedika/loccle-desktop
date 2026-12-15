@@ -1,5 +1,6 @@
 mod artifacts;
 mod media;
+mod motion;
 mod office;
 mod provider;
 mod runtime;

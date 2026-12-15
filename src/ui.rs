@@ -1,4 +1,5 @@
 mod images;
+mod motion;
 mod office;
 
 use std::path::PathBuf;
@@ -55,6 +56,8 @@ struct Turn {
     attachment: Option<ImageFile>,
     #[serde(default)]
     images: Vec<ImageFile>,
+    #[serde(default)]
+    motions: Vec<crate::motion::MotionClip>,
     #[serde(default)]
     remote_image: bool,
     #[serde(default)]
@@ -138,6 +141,8 @@ struct Chat {
     image_size: ImageSize,
     #[serde(default)]
     attachment: Option<ImageFile>,
+    #[serde(default)]
+    motion_images: Vec<ImageFile>,
     #[serde(skip)]
     artifact_notice: Option<String>,
     #[serde(skip)]
@@ -231,6 +236,7 @@ pub struct Desktop {
     importing: Option<usize>,
     exporting: bool,
     preview: Option<uuid::Uuid>,
+    playing_motion: Option<uuid::Uuid>,
     storage: Option<Storage>,
     storage_error: Option<String>,
     draft_save: Option<Task<()>>,
@@ -334,6 +340,7 @@ impl Desktop {
             importing: None,
             exporting: false,
             preview: None,
+            playing_motion: None,
             storage,
             storage_error,
             draft_save: None,
@@ -423,6 +430,7 @@ impl Desktop {
         self.chats[self.active].draft = self.input.read(cx).value().to_string();
         self.active = index;
         self.preview = None;
+        self.playing_motion = None;
         self.settings = None;
         self.error = None;
         let draft = self.chats[index].draft.clone();
@@ -554,13 +562,52 @@ impl Desktop {
             None
         } else {
             let Some(store) = self.storage.as_ref().map(Storage::artifacts) else {
-                self.error = Some("Image skills need local workspace storage.".into());
+                self.error = Some("Media skills need local workspace storage.".into());
                 cx.notify();
                 return;
             };
             Some(store)
         };
-        let (worker, history_len) = if skill.office() {
+        let (worker, history_len) = if skill == Skill::Motion {
+            if self.importing == Some(id) {
+                return;
+            }
+            if let Err(error) = crate::motion::ffmpeg_status() {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+            let Some(motion_store) = self.storage.as_ref().map(Storage::motion) else {
+                self.error = Some("Motion needs local workspace storage.".into());
+                cx.notify();
+                return;
+            };
+            let history: Vec<_> = chat
+                .turns
+                .iter()
+                .filter(|turn| {
+                    matches!(turn.status, TurnStatus::Complete)
+                        && !turn.remote_image
+                        && turn.office_skill.is_none()
+                })
+                .flat_map(Turn::model_history)
+                .collect();
+            let len = history.len();
+            let job = crate::motion::Job {
+                store: motion_store,
+                image_store: store.expect("motion skill has an image store"),
+                images: chat.motion_images.clone(),
+            };
+            (
+                runtime::start(
+                    self.provider.clone(),
+                    history,
+                    prompt.clone(),
+                    RunTools::Motion(job),
+                ),
+                len,
+            )
+        } else if skill.office() {
             let Some(input) = chat
                 .document
                 .clone()
@@ -645,6 +692,7 @@ impl Desktop {
             status: TurnStatus::Running,
             attachment,
             images: Vec::new(),
+            motions: Vec::new(),
             remote_image,
             office_skill: skill.office().then_some(skill),
             documents: vec![],
@@ -665,7 +713,8 @@ impl Desktop {
                     .recv()
                     .await
                     .unwrap_or_else(|_| Update::Error("Worker disconnected".into()));
-                let artifact_ready = matches!(&event, Update::Image(_) | Update::Office(_));
+                let artifact_ready =
+                    matches!(&event, Update::Image(_) | Update::Office(_) | Update::Motion(_));
                 let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
                     .update(cx, |this, cx| {
@@ -699,6 +748,24 @@ impl Desktop {
                                         this.preview = Some(output.file().id());
                                     }
                                     turn.images.push(output.keep());
+                                }
+                            }
+                            Update::Motion(output) => {
+                                if this.run.as_ref().is_some_and(|run| run.stop.is_some())
+                                    && let Some(storage) = &this.storage
+                                {
+                                    match output.keep(&storage.motion()) {
+                                        Ok(clip) => {
+                                            if this.active == id {
+                                                this.playing_motion = Some(clip.id);
+                                            }
+                                            turn.motions.push(clip);
+                                        }
+                                        Err(e) => {
+                                            chat.artifact_notice =
+                                                Some(format!("Could not store motion clip. {e}"));
+                                        }
+                                    }
                                 }
                             }
                             Update::MediaDone(output) => {
@@ -1027,6 +1094,7 @@ impl Desktop {
             match chat.skill {
                 Skill::GenerateImage => "Generate",
                 Skill::AiImageEdit => "Upload & edit",
+                Skill::Motion => "Render",
                 Skill::Excel | Skill::Word => "Send preview",
                 _ => "Send",
             }
@@ -1062,20 +1130,35 @@ impl Desktop {
                     .gap_2()
                     .p_3()
                     .rounded_xl()
-                    .when(chat.skill.needs_attachment() && !busy, |composer| {
-                        composer.on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
-                            if let [path] = paths.paths() {
-                                view.attach_image(
-                                    images::ImageSource::File(path.clone()),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                view.error = Some("Attach one image at a time.".into());
-                                cx.notify();
-                            }
-                        }))
-                    })
+                    .when(
+                        (chat.skill.needs_attachment() || chat.skill == Skill::Motion) && !busy,
+                        |composer| {
+                            composer.on_drop(cx.listener(
+                                |view, paths: &ExternalPaths, window, cx| {
+                                    if view.chats[view.active].skill == Skill::Motion {
+                                        if !paths.paths().is_empty() {
+                                            view.attach_motion_images(
+                                                motion::MotionImageSource::Files(
+                                                    paths.paths().to_vec(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    } else if let [path] = paths.paths() {
+                                        view.attach_image(
+                                            images::ImageSource::File(path.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        view.error = Some("Attach one image at a time.".into());
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        },
+                    )
                     .border_1()
                     .border_color(rgb(0xd5d4e3))
                     .bg(white())
@@ -1094,9 +1177,21 @@ impl Desktop {
                                     return false;
                                 };
                                 view.update(cx, |view, cx| {
-                                    if !view.chats[view.active].skill.needs_attachment()
-                                        || view.run.is_some()
-                                    {
+                                    let skill = view.chats[view.active].skill;
+                                    if view.run.is_some() {
+                                        return false;
+                                    }
+                                    if skill == Skill::Motion {
+                                        view.attach_motion_images(
+                                            motion::MotionImageSource::Clipboard(
+                                                image.bytes.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                        return true;
+                                    }
+                                    if !skill.needs_attachment() {
                                         return false;
                                     }
                                     view.attach_image(
@@ -1111,6 +1206,9 @@ impl Desktop {
                     )
                     .when(chat.skill.needs_attachment() && !busy, |composer| {
                         composer.child(self.attachment_controls(chat, cx))
+                    })
+                    .when(chat.skill == Skill::Motion && !busy, |composer| {
+                        composer.child(self.motion_controls(chat, cx))
                     })
                     .when(chat.skill.office() && !busy, |composer| {
                         composer.child(self.office_controls(chat, cx))
@@ -1216,6 +1314,7 @@ impl Render for Desktop {
         let hint = match chat.skill {
             Skill::GenerateImage => "Describe the image you want to generate.",
             Skill::AiImageEdit => "Attach an image and describe what to change.",
+            Skill::Motion => "Attach images and describe your timeline, titles, and transitions.",
             _ => self.provider.hint(),
         };
         let title = chat
@@ -1296,6 +1395,7 @@ impl Render for Desktop {
                     .children(turn.images.iter().map(|image| {
                         self.image_card(image, turn.attachment.as_ref(), turn.remote_image, cx)
                     }))
+                    .children(turn.motions.iter().map(|clip| self.motion_card(clip, cx)))
                     .when_some(
                         match &turn.status {
                             TurnStatus::Incomplete(notice) => Some(notice.clone()),
@@ -1398,6 +1498,7 @@ mod tests {
                         status: TurnStatus::Running,
                         attachment: None,
                         images: Vec::new(),
+                        motions: Vec::new(),
                         remote_image: false,
                         office_skill: None,
                         documents: vec![],
@@ -1423,6 +1524,63 @@ mod tests {
         assert_eq!(chat.turns[0].prompt(), "First message");
         assert!(matches!(chat.turns[0].status, TurnStatus::Running));
         assert!(chat.turns[0].streaming.is_empty());
+    }
+
+    #[test]
+    fn workspace_restores_motion_skill_attachments_and_clips() {
+        let directory = tempfile::tempdir().unwrap();
+        let image_store = crate::artifacts::ImageStore::new(directory.path().join("artifacts"));
+        let sample = directory.path().join("slide.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 120, 220, 255]))
+            .save(&sample)
+            .unwrap();
+        let attached = image_store.import(&sample).unwrap();
+        let clip = crate::motion::MotionClip {
+            id: uuid::Uuid::new_v4(),
+            name: "promo.mp4".into(),
+            width: 640,
+            height: 360,
+            fps: 24,
+            duration_ms: 5000,
+            format: crate::motion::VideoFormat::Mp4,
+            scenes: vec![crate::motion::SceneSummary {
+                start_ms: 0,
+                end_ms: 5000,
+                image: Some("img-1".into()),
+                title: Some("Promo".into()),
+                transition: "cut".into(),
+            }],
+            overlays: vec![],
+        };
+        let workspace = Workspace {
+            active: 0,
+            chats: vec![Chat {
+                skill: crate::skills::Skill::Motion,
+                motion_images: vec![attached.clone()],
+                turns: vec![Turn {
+                    messages: vec![loccle::AgentMessage::user("Make a 5s promo")],
+                    status: TurnStatus::Complete,
+                    attachment: None,
+                    images: Vec::new(),
+                    motions: vec![clip.clone()],
+                    remote_image: false,
+                    office_skill: None,
+                    documents: vec![],
+                    streaming: String::new(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let storage = Storage::in_directory(directory.path().to_owned()).unwrap();
+        storage.save(&workspace).unwrap();
+        let restored: Workspace = storage.load().unwrap().unwrap();
+        assert_eq!(restored.chats[0].skill, crate::skills::Skill::Motion);
+        assert_eq!(restored.chats[0].motion_images.len(), 1);
+        assert_eq!(restored.chats[0].motion_images[0].id(), attached.id());
+        assert_eq!(restored.chats[0].turns[0].motions.len(), 1);
+        assert_eq!(restored.chats[0].turns[0].motions[0].id, clip.id);
+        assert_eq!(restored.chats[0].turns[0].motions[0].duration_ms, 5000);
     }
 
     #[test]
@@ -1553,6 +1711,7 @@ mod tests {
                             status: TurnStatus::Complete,
                             attachment: Some(input),
                             images: vec![output],
+                            motions: Vec::new(),
                             remote_image: false,
                             office_skill: None,
                             documents: vec![],
@@ -1572,6 +1731,61 @@ mod tests {
                         chat.skill = crate::skills::Skill::Word;
                         chat.document =
                             Some(crate::office::Input::report("Synthetic summary".into()));
+                        view.save(cx);
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    desktop.update(cx, |view, cx| {
+                        let store = view.storage.as_ref().unwrap().artifacts();
+                        let motion_store = view.storage.as_ref().unwrap().motion();
+                        let f1 = directory.path().join("motion-a.png");
+                        let f2 = directory.path().join("motion-b.png");
+                        image::RgbaImage::from_pixel(64, 36, image::Rgba([210, 50, 50, 255]))
+                            .save(&f1)
+                            .unwrap();
+                        image::RgbaImage::from_pixel(64, 36, image::Rgba([40, 110, 220, 255]))
+                            .save(&f2)
+                            .unwrap();
+                        let images = vec![store.import(&f1).unwrap(), store.import(&f2).unwrap()];
+                        let job = crate::motion::Job {
+                            store: motion_store.clone(),
+                            image_store: store,
+                            images: images.clone(),
+                        };
+                        let spec: crate::motion::MotionSpec =
+                            serde_json::from_value(serde_json::json!({
+                                "width": 160,
+                                "height": 90,
+                                "fps": 12,
+                                "format": "mp4",
+                                "scenes": [
+                                    { "duration_ms": 1000, "image": "img-1", "title": "Preview" },
+                                    { "duration_ms": 1000, "image": "img-2", "transition": "fade", "transition_ms": 300 }
+                                ]
+                            }))
+                            .unwrap();
+                        let clip = job
+                            .render(spec, &tokio_util::sync::CancellationToken::new(), &|_| {})
+                            .unwrap()
+                            .keep(&motion_store)
+                            .unwrap();
+                        let chat = &mut view.chats[view.active];
+                        chat.skill = crate::skills::Skill::Motion;
+                        chat.motion_images = images;
+                        view.playing_motion = Some(clip.id);
+                        chat.turns.push(Turn {
+                            messages: vec![loccle::AgentMessage::user("Render a clip")],
+                            status: TurnStatus::Complete,
+                            attachment: None,
+                            images: Vec::new(),
+                            motions: vec![clip],
+                            remote_image: false,
+                            office_skill: None,
+                            documents: vec![],
+                            streaming: String::new(),
+                        });
                         view.save(cx);
                         cx.notify();
                     });

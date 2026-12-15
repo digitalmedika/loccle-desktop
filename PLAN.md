@@ -1,6 +1,6 @@
 # Loccle Desktop — Development Plan
 
-**Status** · December 14, 2026. Phases 0–3 are implemented. Phase 3 has passed tests against a local image API fixture.
+**Status** · December 15, 2026. Phases 0–5 are implemented.
 
 The Linux preview uses the Loccle SDK with a saved provider profile or
 environment settings. An unconfigured installation uses the local demo.
@@ -8,13 +8,22 @@ The app restores chat history, project folders, drafts, and the last selected
 chat. Sidebar search and project reconnection are available. Users can enable
 workspace file reads per project conversation and approve or deny each read.
 Keys entered in the profile screen are held for the current launch.
-The built-in General and Edit Image skills are selectable per conversation.
+Built-in General, Edit Image, Generate Image, AI Edit, Motion, Excel, and Word
+skills are selectable per conversation.
 Edit Image processes one attachment locally through the SDK tool interface,
 with a before-and-after preview in the conversation and export to a new file.
 Generate Image and AI Edit use a separate GPT Image-compatible provider.
 The app sends one request per user submission, reports its stage, and validates
 the returned PNG before displaying it. A live image provider still needs
 dedicated configuration.
+Excel and Word use a bounded native Rust OOXML worker for inspecting previews,
+editing existing cell values and simple paragraphs, and creating new Word
+reports with diff review before export.
+Motion renders structured timelines with attached images, `cosmic-text` titles
+and overlays, camera motion, and transitions locally into `ffmpeg` in a staging
+directory, validates outputs with container/codec checks and `ffprobe`, plays
+inline previews in the conversation, exports MP4 or GIF copies, and cleans up
+partial files on Stop.
 See [README.md](README.md) for startup and verification instructions.
 
 Loccle Desktop is a general-purpose AI assistant built with Rust, GPUI Kit, and
@@ -249,7 +258,7 @@ design. All skills in section 3 are part of the product roadmap.
 | [x] 2 · Skills and attachments | Build the registry, imports, output IDs, local Edit Image operations, preview panel, and export. | The 1080 × 1080 example works in both contexts. The original hash is unchanged. The output reopens after restart. |
 | [x] 3 · AI images | Integrate one provider for generation and editing. Handle progress, errors, and cancellation. | Generate an image, revise it with a prompt, and compare versions. A timeout never causes a duplicate submission. |
 | [x] 4 · Excel and Word | Use a bounded local OOXML worker for existing cell values, simple paragraphs and new reports. Review text changes before export. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |
-| [ ] 5 · Motion | Implement a simple timeline, rendering, preview, export, and cancellation. | Two images and a title produce a playable five-second clip. Stop removes partial files. |
+| [x] 5 · Motion | Implement a simple timeline, rendering, preview, export, and cancellation. | Two images and a title produce a playable five-second clip. Stop removes partial files. |
 | [ ] 6 · Coding | Add project tools, diffs, patch and command approvals, and optional checkpoints. | Rejecting a patch leaves files unchanged. Approving it applies the reviewed changes and shows test results. |
 | [ ] 7 · Distribution | Package for Linux first. Check dependencies, migrations, recovery, keyboard access, and small windows. | A clean installation opens Chat. Missing dependencies show specific guidance and leave unrelated skills available. |
 

@@ -9,6 +9,7 @@ pub(super) enum ImageSource {
 
 pub(super) enum Export {
     Image(ImageFile),
+    Motion(crate::motion::MotionClip),
     Office(uuid::Uuid, &'static str),
 }
 impl Desktop {
@@ -104,8 +105,10 @@ impl Desktop {
             .or_else(std::env::home_dir)
             .unwrap_or_else(|| ".".into());
         let office = self.storage.as_ref().unwrap().office();
+        let motion = self.storage.as_ref().unwrap().motion();
         let name = match &file {
             Export::Image(image) => image.name.clone(),
+            Export::Motion(clip) => clip.name.clone(),
             Export::Office(_, ext) => format!("edited.{ext}"),
         };
         let choice = cx.prompt_for_new_path(&directory, Some(&name));
@@ -119,6 +122,9 @@ impl Desktop {
                             match file {
                                 Export::Image(image) => {
                                     store.export(&image, &path, project.as_deref())
+                                }
+                                Export::Motion(clip) => {
+                                    motion.export(&clip, &path, project.as_deref())
                                 }
                                 Export::Office(id, ext) => crate::artifacts::export_copy(
                                     &office.path(id),
@@ -253,6 +259,7 @@ impl Desktop {
         let shown = self.preview == Some(output.id());
         let export = output.clone();
         let reuse = output.clone();
+        let to_motion = output.clone();
         let preview_id = output.id();
         let show_image = |label: &'static str, path: PathBuf| {
             column()
@@ -337,6 +344,27 @@ impl Desktop {
                                 chat.artifact_notice = None;
                                 view.input.update(cx, |state, cx| state.focus(window, cx));
                                 view.save(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("to-motion-{id}"))
+                            .ghost()
+                            .label("Add to Motion")
+                            .disabled(
+                                self.run.is_some()
+                                    || self.importing.is_some()
+                                    || self.chats[self.active].motion_images.len()
+                                        >= crate::motion::MAX_MOTION_IMAGES,
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                let chat = &mut view.chats[view.active];
+                                if chat.motion_images.len() < crate::motion::MAX_MOTION_IMAGES {
+                                    chat.motion_images.push(to_motion.clone());
+                                    chat.skill = Skill::Motion;
+                                    chat.artifact_notice = None;
+                                    view.input.update(cx, |state, cx| state.focus(window, cx));
+                                    view.save(cx);
+                                }
                             })),
                     ),
             )

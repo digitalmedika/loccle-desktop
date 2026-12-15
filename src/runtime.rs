@@ -56,6 +56,7 @@ pub enum Update {
     Done(Vec<AgentMessage>),
     Approval(Approval),
     Image(PendingImage),
+    Motion(crate::motion::PendingMotion),
     Office(crate::office::Pending),
     MediaDone(PendingImage),
     Progress(&'static str),
@@ -86,6 +87,7 @@ pub enum RunTools {
     None,
     Project(PathBuf),
     Image(ImageJob),
+    Motion(crate::motion::Job),
     Office(crate::office::Job),
 }
 
@@ -151,7 +153,9 @@ pub fn start(
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
     let tools = match tools {
-        RunTools::Office(_) | RunTools::Image(_) if provider.profile().is_none() => {
+        RunTools::Office(_) | RunTools::Image(_) | RunTools::Motion(_)
+            if provider.profile().is_none() =>
+        {
             return Err(std::io::Error::other(
                 "Configure a model with tool calling to use this skill.",
             ));
@@ -227,6 +231,7 @@ fn run(
     match tools {
         RunTools::None => {}
         RunTools::Image(job) => configure_image(&mut config, job, tx.clone())?,
+        RunTools::Motion(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Office(job) => job.configure(&mut config, tx.clone())?,
         RunTools::Project(root) => {
             config.cwd = Some(root);
@@ -480,6 +485,161 @@ mod tests {
         assert!(store.path(&output).exists());
         assert!(matches!(updates.recv_blocking().unwrap(), Update::Text(_)));
         assert!(matches!(updates.recv_blocking().unwrap(), Update::Done(_)));
+    }
+
+    struct MotionModel {
+        duration_ms: u32,
+    }
+
+    impl AgentModel for MotionModel {
+        fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+            assert_eq!(request.tools.len(), 1);
+            assert_eq!(request.tools[0].name, "render_motion");
+            let prompt = request.system_prompt.unwrap();
+            assert!(prompt.contains("img-1"));
+            assert!(prompt.contains("img-2"));
+            let has_output = request
+                .messages
+                .iter()
+                .any(|message| message.role == loccle::AgentMessageRole::Tool);
+            let (event, reason) = if has_output {
+                (
+                    AgentModelEvent::TextDelta {
+                        text: "Rendered your clip.".into(),
+                    },
+                    AgentModelFinishReason::Stop,
+                )
+            } else {
+                let half = self.duration_ms / 2;
+                (
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(0),
+                        tool_call_id: Some("motion-1".into()),
+                        tool_name: Some("render_motion".into()),
+                        input_text: None,
+                        input: Some(serde_json::json!({
+                            "width": 320,
+                            "height": 180,
+                            "fps": 24,
+                            "format": "mp4",
+                            "scenes": [
+                                { "duration_ms": half, "image": "img-1", "title": "Launch Reel", "motion": "zoom_in" },
+                                { "duration_ms": self.duration_ms - half, "image": "img-2", "transition": "fade", "transition_ms": 400, "motion": "zoom_out" }
+                            ]
+                        })),
+                        metadata: None,
+                    },
+                    AgentModelFinishReason::ToolCalls,
+                )
+            };
+            stream::iter([
+                event,
+                AgentModelEvent::Finish {
+                    reason,
+                    request_id: None,
+                    error: None,
+                    error_class: None,
+                    error_retryable: None,
+                },
+            ])
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn skill_runs_motion_tool_and_stop_removes_partial_files() {
+        use crate::{artifacts::ImageStore, motion};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let image_store = ImageStore::new(dir.path().join("images"));
+        let p1 = dir.path().join("a.png");
+        let p2 = dir.path().join("b.png");
+        image::RgbaImage::from_pixel(64, 36, image::Rgba([200, 40, 40, 255]))
+            .save(&p1)
+            .unwrap();
+        image::RgbaImage::from_pixel(64, 36, image::Rgba([40, 80, 200, 255]))
+            .save(&p2)
+            .unwrap();
+        let images = vec![
+            image_store.import(&p1).unwrap(),
+            image_store.import(&p2).unwrap(),
+        ];
+
+        // 1. Complete 5-second clip run
+        let motion_store = motion::Store(dir.path().join("motion-ok"));
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(MotionModel { duration_ms: 5000 })),
+                ..Default::default()
+            },
+            "Create a 5-second showcase clip".into(),
+            RunTools::Motion(motion::Job {
+                store: motion_store.clone(),
+                image_store: image_store.clone(),
+                images: images.clone(),
+            }),
+        )
+        .unwrap();
+        let mut published = None;
+        let mut saw_progress = false;
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) => saw_progress = true,
+                Update::Motion(pending) => published = Some(pending.keep(&motion_store).unwrap()),
+                Update::Text(_) => {}
+                Update::Done(_) => break,
+                other => panic!("Unexpected motion update: {other:?}"),
+            }
+        }
+        assert!(saw_progress);
+        let clip = published.expect("Expected a validated motion clip");
+        assert_eq!(
+            (clip.width, clip.height, clip.duration_ms),
+            (320, 180, 5000)
+        );
+        assert!(motion_store.video_path(&clip).is_file());
+        assert!(motion_store.preview_path(&clip).is_file());
+        assert!(motion_store.poster_path(&clip).is_file());
+
+        // 2. Stop mid-render removes partial files
+        let stop_store = motion::Store(dir.path().join("motion-stop"));
+        let (stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(MotionModel {
+                    duration_ms: 30_000,
+                })),
+                ..Default::default()
+            },
+            "Render a 30-second clip".into(),
+            RunTools::Motion(motion::Job {
+                store: stop_store.clone(),
+                image_store,
+                images,
+            }),
+        )
+        .unwrap();
+        let mut stop = Some(stop);
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(stage) => {
+                    if stage.contains("Rendering")
+                        && let Some(tx) = stop.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+                Update::Stopped => break,
+                Update::Motion(_) => {
+                    // If Stop happened to race right at the end, dropping PendingMotion still cleans staging
+                }
+                Update::Text(_) => {}
+                other => panic!("Unexpected stop update: {other:?}"),
+            }
+        }
+        if stop_store.0.exists() {
+            assert_eq!(std::fs::read_dir(&stop_store.0).unwrap().count(), 0);
+        }
     }
 
     #[test]
