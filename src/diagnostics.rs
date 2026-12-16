@@ -19,15 +19,18 @@ pub fn git_status() -> Result<String, &'static str> {
 }
 
 pub(crate) fn detect_git(bin: &str) -> Result<String, &'static str> {
+    #[cfg(windows)]
+    const MISSING_GIT: &str = "Git was not found on PATH. Install git from https://git-scm.com/download/win and add it to PATH for optional Coding checkpoints. Other skills remain available.";
+    #[cfg(not(windows))]
+    const MISSING_GIT: &str = "Git was not found on PATH. Install git (e.g. `sudo dnf install git` or `sudo apt install git`) for optional Coding checkpoints. Other skills remain available.";
+
     let output = Command::new(bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| {
-            "Git was not found on PATH. Install git (e.g. `sudo dnf install git` or `sudo apt install git`) for optional Coding checkpoints. Other skills remain available."
-        })?;
+        .map_err(|_| MISSING_GIT)?;
     if !output.status.success() {
         return Err("Git did not respond cleanly. Check your git installation.");
     }
@@ -138,6 +141,8 @@ mod tests {
         let git_err = detect_git("nonexistent-git-binary-loccle-test").unwrap_err();
         assert!(git_err.contains("Install git"));
         assert!(git_err.contains("Other skills remain available"));
+        #[cfg(windows)]
+        assert!(git_err.contains("git-scm.com/download/win"));
     }
 
     #[test]

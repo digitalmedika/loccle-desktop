@@ -1084,6 +1084,7 @@ mod tests {
         assert!(create_checkpoint(root).is_err());
 
         run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "core.autocrlf", "false"]).unwrap();
         fs::write(root.join("app.txt"), "v1\n").unwrap();
         fs::write(root.join("keep.txt"), "stay\n").unwrap();
         run_git(root, &["add", "."]).unwrap();

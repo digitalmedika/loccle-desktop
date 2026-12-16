@@ -33,9 +33,10 @@ Coding provides workspace-scoped project tools (`read_files`,
 mandatory patch and command approvals, pass/fail command output cards, and
 optional Git checkpoints with restore when inside a Git repository. Standalone
 Chat keeps filesystem and shell tools disabled.
-Linux packaging assets (`packaging/linux/`), `--check-deps` diagnostics, and
-in-app capability status show specific guidance for missing optional tools
-without blocking unrelated skills.
+Distribution scripts package Linux (`packaging/linux/`) and Windows x64
+(`packaging/windows/`). The `--check-deps` diagnostics and in-app capability
+status show specific guidance for missing optional tools without blocking
+unrelated skills.
 See [README.md](README.md) for startup, packaging, and verification instructions.
 
 Loccle Desktop is a general-purpose AI assistant built with Rust, GPUI Kit, and
@@ -272,7 +273,8 @@ design. All skills in section 3 are part of the product roadmap.
 | [x] 4 · Excel and Word | Use a bounded local OOXML worker for existing cell values, simple paragraphs and new reports. Review text changes before export. | Complete the Excel-to-Word example. Reopen both files, preserve unrelated content, and reject unsafe edits. |
 | [x] 5 · Motion | Implement a simple timeline, rendering, preview, export, and cancellation. | Two images and a title produce a playable five-second clip. Stop removes partial files. |
 | [x] 6 · Coding | Add project tools, diffs, patch and command approvals, and optional checkpoints. | Rejecting a patch leaves files unchanged. Approving it applies the reviewed changes and shows test results. |
-| [x] 7 · Distribution | Package for Linux first. Check dependencies, migrations, recovery, keyboard access, and small windows. | A clean installation opens Chat. Missing dependencies show specific guidance and leave unrelated skills available. |
+| [x] 7 · Distribution (Linux) | Package for Linux. Check dependencies, migrations, recovery, keyboard access, and small windows. | A clean installation opens Chat. Missing dependencies show specific guidance and leave unrelated skills available. |
+| [ ] Windows x64 distribution validation | Build a portable ZIP with a SHA-256 checksum using the native MSVC toolchain. | On a clean Windows machine, the extracted app opens Chat, restores the local workspace after restart, and reports optional dependencies with Windows-specific guidance. |
 
 ### Testing throughout development
 
@@ -300,5 +302,5 @@ design. All skills in section 3 are part of the product roadmap.
 - **Office processing** — Use native Rust with `zip` and `roxmltree` to edit
   targeted XML ranges and preserve unrelated package contents. No Python
   runtime is required. Expand compatibility testing before adding rich edits.
-- **Platforms** — Use Linux for initial verification. Set macOS and Windows
-  priorities before planning the next distribution packages.
+- **Platforms** — Linux and Windows x64 have packaging scripts. Set macOS
+  priorities before planning the next distribution package.

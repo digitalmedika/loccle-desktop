@@ -1007,7 +1007,11 @@ mod tests {
                         tool_name: Some("run_commands".into()),
                         input_text: None,
                         input: Some(serde_json::json!({
-                            "commands": ["grep -q 'new value' app.txt && echo 'TESTS PASSED'"]
+                            "commands": [if cfg!(windows) {
+                                "type app.txt && echo TESTS PASSED"
+                            } else {
+                                "cat app.txt && echo TESTS PASSED"
+                            }]
                         })),
                         metadata: None,
                     },
@@ -1063,6 +1067,7 @@ mod tests {
             assert!(status.success());
         };
         git(&["init"]);
+        git(&["config", "core.autocrlf", "false"]);
         git(&["add", "."]);
         git(&["commit", "-m", "init"]);
 
@@ -1177,7 +1182,8 @@ mod tests {
         assert_eq!(applied_diffs.len(), 1);
         assert_eq!((applied_diffs[0].added, applied_diffs[0].removed), (1, 1));
         assert_eq!(cmd_outcomes.len(), 1);
-        assert!(cmd_outcomes[0].success);
+        assert!(cmd_outcomes[0].success, "{:?}", cmd_outcomes[0]);
+        assert!(cmd_outcomes[0].output.contains("new value"));
         assert!(cmd_outcomes[0].output.contains("TESTS PASSED"));
 
         // Restoring the checkpoint rewinds the workspace back to pre-turn state

@@ -11,10 +11,15 @@ use serde_json::Value;
 pub const CURRENT_WORKSPACE_VERSION: u32 = 2;
 
 pub fn default_data_dir() -> io::Result<PathBuf> {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
+    #[cfg(windows)]
+    let (data_env, fallback) = ("LOCALAPPDATA", "AppData/Local");
+    #[cfg(not(windows))]
+    let (data_env, fallback) = ("XDG_DATA_HOME", ".local/share");
+
+    let data_home = std::env::var_os(data_env)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
+        .or_else(|| std::env::home_dir().map(|home| home.join(fallback)))
         .ok_or_else(|| io::Error::other("No application data directory"))?;
     Ok(data_home.join("loccle-desktop"))
 }
@@ -208,7 +213,7 @@ impl Storage {
     }
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
+fn sync_directory(#[cfg_attr(not(unix), allow(unused_variables))] path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     Ok(())

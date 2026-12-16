@@ -7,7 +7,7 @@ See [PLAN.md](PLAN.md) for the roadmap.
 
 Keep the Loccle SDK checkout at `../loccle` relative to this repository.
 Install Rust and the [native GPUI Kit prerequisites](https://gpui-kit.com/docs/installation/),
-then run the following command from a Linux desktop session.
+then run the following command from a Linux or Windows desktop session.
 
 ```sh
 cargo run --locked
@@ -44,9 +44,10 @@ Approved reads can store file contents in the local conversation history.
 Later requests include conversation text and omit raw tool results.
 Chats, drafts, and project folders are saved to
 `$XDG_DATA_HOME/loccle-desktop/workspace.json`, or
-`~/.local/share/loccle-desktop/workspace.json` by default on Linux. The app
-restores the last selected conversation. Only one instance can write the local
-workspace at a time.
+`~/.local/share/loccle-desktop/workspace.json` by default on Linux. On Windows,
+they are saved to `%LOCALAPPDATA%\loccle-desktop\workspace.json`. The app restores
+the last selected conversation. Only one instance can write the local workspace
+at a time.
 
 - Choose **New chat** for a standalone conversation.
 - Choose **Add Folder** to register a project and start its first conversation.
@@ -197,7 +198,7 @@ before writing, and run approved verification commands.
   `git stash list`) and restore the workspace to that checkpoint from the turn
   card if `HEAD` has not moved.
 
-## Linux packaging and diagnostics
+## Packaging and diagnostics
 
 Check local dependencies and provider configuration from a terminal without
 opening a window:
@@ -205,6 +206,8 @@ opening a window:
 ```sh
 cargo run --locked -- --check-deps
 ```
+
+### Linux
 
 Build a distributable Linux archive (release binary, `.desktop` launcher,
 scalable SVG icon, and `install.sh` / `uninstall.sh` for `~/.local`):
@@ -218,6 +221,28 @@ with a `.sha256` checksum. Extract it and run `./install.sh` to install under
 `~/.local` (or set `PREFIX=/your/prefix`). A clean installation opens directly
 in Chat; missing optional tools (`git`) report specific install
 guidance in Settings and `--check-deps` while keeping unrelated skills usable.
+
+### Windows x64
+
+On Windows, keep the Loccle SDK checkout at `../loccle`, install the Rust
+`x86_64-pc-windows-msvc` target and [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/)
+with the **Desktop development with C++** workload and Windows SDK, and meet
+the [native GPUI Kit prerequisites](https://gpui-kit.com/docs/installation/).
+Run from PowerShell in the repository root:
+
+```powershell
+.\packaging\windows\build-windows-bundle.ps1
+```
+
+If local scripts are disabled and your policy permits it, run the trusted
+build script with `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\packaging\windows\build-windows-bundle.ps1`.
+This applies only to that PowerShell process.
+
+The script builds `dist/loccle-desktop-<version>-windows-x86_64.zip` with a
+`.sha256` checksum. Extract the ZIP and open `loccle-desktop.exe`. No installer
+or administrator access is needed. From PowerShell in the extracted folder,
+run `.\loccle-desktop.exe --check-deps` to check local capabilities. Git for
+Windows is optional and only needed for Coding checkpoints.
 
 ## Verify
 
