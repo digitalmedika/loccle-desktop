@@ -27,9 +27,13 @@ impl Config {
     }
 
     fn from_values(mut get: impl FnMut(&str) -> Option<String>) -> Result<Self, &'static str> {
-        let missing = "Set APPWRITE_ENDPOINT and APPWRITE_PROJECT_ID in .env to enable login.";
-        let endpoint = get("APPWRITE_ENDPOINT").ok_or(missing)?;
-        let project = get("APPWRITE_PROJECT_ID").ok_or(missing)?;
+        let mut read = |key: &str, default: &str| {
+            get(key)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| default.into())
+        };
+        let endpoint = read("APPWRITE_ENDPOINT", "https://sgp.cloud.appwrite.io/v1");
+        let project = read("APPWRITE_PROJECT_ID", "6b232f8c00225a472403");
         let project = project.trim();
         if !valid_id(project) {
             return Err("Check APPWRITE_PROJECT_ID in .env.");
@@ -55,7 +59,7 @@ impl Config {
             .path_segments_mut()
             .expect("HTTP URL")
             .pop_if_empty();
-        let provider = get("APPWRITE_OAUTH_PROVIDER").unwrap_or_else(|| "google".into());
+        let provider = read("APPWRITE_OAUTH_PROVIDER", "google");
         let provider = provider.trim();
         if !valid_id(provider) {
             return Err("Check APPWRITE_OAUTH_PROVIDER in .env.");
@@ -366,6 +370,30 @@ mod tests {
             "APPWRITE_PROJECT_ID" => Some("test-project".into()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn uses_built_in_defaults_for_missing_or_blank_values() {
+        for value in [None, Some(""), Some(" \t ")] {
+            let config = Config::from_values(|_| value.map(str::to_owned)).unwrap();
+            assert_eq!(config.endpoint.as_str(), "https://sgp.cloud.appwrite.io/v1");
+            assert_eq!(config.project, "6b232f8c00225a472403");
+            assert_eq!(config.provider, "google");
+        }
+    }
+
+    #[test]
+    fn applies_overrides_per_setting() {
+        let config = Config::from_values(|key| match key {
+            "APPWRITE_ENDPOINT" => Some(" https://example.com/v1/ ".into()),
+            "APPWRITE_PROJECT_ID" => Some(" ".into()),
+            "APPWRITE_OAUTH_PROVIDER" => Some(" github ".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(config.endpoint.as_str(), "https://example.com/v1");
+        assert_eq!(config.project, "6b232f8c00225a472403");
+        assert_eq!(config.provider, "github");
     }
 
     #[test]

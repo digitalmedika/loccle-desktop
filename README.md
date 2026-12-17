@@ -19,6 +19,9 @@ Loccle shows a welcome screen at startup. Choose **Skip** to open the local
 workspace without an account, or **Login** to sign in through Appwrite in the
 default browser and return to Loccle.
 
+Login uses the built-in Loccle Appwrite project with Google by default; no `.env`
+file is required. To use your own Appwrite project:
+
 1. In your Appwrite project, register a **Web** platform with hostname
    `127.0.0.1`. Loccle uses a temporary loopback port for the browser callback.
 2. Enable the OAuth provider in **Auth → Settings**. Register the redirect
@@ -30,6 +33,9 @@ default browser and return to Loccle.
    APPWRITE_PROJECT_ID=your-project-id
    APPWRITE_OAUTH_PROVIDER=google
    ```
+
+Process environment variables take precedence over `.env`. Each missing or
+blank setting uses its built-in default.
 
 No Appwrite API key is needed. The session is held in memory only; login is
 optional on every launch. Signing in does not sync or upload your local workspace.
