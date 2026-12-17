@@ -1,4 +1,5 @@
 mod artifacts;
+mod auth;
 mod coding;
 mod diagnostics;
 mod media;
@@ -88,7 +89,7 @@ fn main() -> std::process::ExitCode {
         };
         let window = gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Loccle");
-            cx.new(|cx| ui::Desktop::new(window, cx, provider::Provider::load()))
+            cx.new(|_| ui::Startup::new())
         });
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {

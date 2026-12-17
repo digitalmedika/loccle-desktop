@@ -13,6 +13,36 @@ then run the following command from a Linux or Windows desktop session.
 cargo run --locked
 ```
 
+### Optional Appwrite login
+
+Loccle shows a welcome screen at startup. Choose **Skip** to open the local
+workspace without an account, or **Login** to sign in through Appwrite in the
+default browser and return to Loccle.
+
+1. In your Appwrite project, register a **Web** platform with hostname
+   `127.0.0.1`. Loccle uses a temporary loopback port for the browser callback.
+2. Enable the OAuth provider in **Auth → Settings**. Register the redirect
+   URI shown by Appwrite with the OAuth provider (not the loopback URL).
+3. Add the following to `.env` and restart Loccle:
+
+   ```dotenv
+   APPWRITE_ENDPOINT=https://<region>.cloud.appwrite.io/v1
+   APPWRITE_PROJECT_ID=your-project-id
+   APPWRITE_OAUTH_PROVIDER=google
+   ```
+
+No Appwrite API key is needed. The session is held in memory only; login is
+optional on every launch. Signing in does not sync or upload your local workspace.
+
+If the browser returns to `127.0.0.1` but sign-in fails, check the message in
+Loccle or on that page. For an OAuth provider rejection, verify the provider's
+client ID, client secret, and the exact redirect URI shown by Appwrite. If your
+Google OAuth app is in testing mode, make sure the account is a test user. If
+Appwrite rejects the one-time token, start a fresh login from Loccle rather than
+reloading the callback tab. Do not share callback URLs or secrets.
+
+### Model provider
+
 Open **Provider settings** in the sidebar to choose a provider ID, API base
 URL, and model. The profile saves locally. An API key entered in that screen
 lasts until the app closes. A blank key keeps an existing key for the same
