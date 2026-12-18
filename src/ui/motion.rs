@@ -119,7 +119,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let count = chat.motion_images.len();
-        let missing_model = self.provider.profile().is_none();
+        let missing_model = !self.provider.is_configured();
         if count == 0 && !missing_model {
             return None;
         }

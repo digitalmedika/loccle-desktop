@@ -149,6 +149,10 @@ impl Provider {
         matches!(self, Self::Managed(_))
     }
 
+    pub fn is_configured(&self) -> bool {
+        matches!(self, Self::Configured(_) | Self::Managed(_))
+    }
+
     pub fn with_managed_model(&self, model: &str) -> Option<Self> {
         let Self::Managed(managed) = self else {
             return None;

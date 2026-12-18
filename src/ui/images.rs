@@ -168,7 +168,7 @@ impl Desktop {
         chat: &Chat,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
-        let missing_model = chat.skill == Skill::EditImage && self.provider.profile().is_none();
+        let missing_model = chat.skill == Skill::EditImage && !self.provider.is_configured();
         if chat.attachment.is_none() && !missing_model {
             return None;
         }

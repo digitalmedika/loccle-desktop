@@ -550,7 +550,7 @@ impl ProviderForm {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SettingsTab {
+pub(super) enum SettingsTab {
     #[default]
     LoccleCloud,
     Byok,
@@ -578,6 +578,8 @@ pub struct Desktop {
     restoring_checkpoint: bool,
     skill_menu_open: bool,
     coding_mode_menu_open: bool,
+    model_menu_open: bool,
+    model_search: Entity<InputState>,
     sidebar_visible: bool,
     compact_drawer_open: bool,
     narrow_window: bool,
@@ -657,6 +659,9 @@ impl Desktop {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations"));
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Cari model…"));
+        cx.subscribe(&model_search, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Ask Loccle anything…")
@@ -726,6 +731,8 @@ impl Desktop {
             restoring_checkpoint: false,
             skill_menu_open: false,
             coding_mode_menu_open: false,
+            model_menu_open: false,
+            model_search,
             sidebar_visible: true,
             compact_drawer_open: false,
             narrow_window: false,
@@ -768,6 +775,7 @@ impl Desktop {
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skill_menu_open = false;
         self.coding_mode_menu_open = false;
+        self.model_menu_open = false;
         self.compact_drawer_open = false;
         self.settings = Some(ProviderForm::new(window, cx, self.provider.profile()));
         self.settings_tab = SettingsTab::LoccleCloud;
@@ -776,6 +784,27 @@ impl Desktop {
         if self.session.is_some() {
             self.refresh_billing_status(cx);
         }
+    }
+
+    fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run.is_some() {
+            return;
+        }
+        self.model_menu_open = !self.model_menu_open;
+        if self.model_menu_open {
+            self.skill_menu_open = false;
+            self.coding_mode_menu_open = false;
+            self.model_search.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+                state.focus(window, cx);
+            });
+            if self.session.is_some() && self.billing.cloud_models.is_empty() {
+                self.refresh_billing_status(cx);
+            }
+        } else {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -790,6 +819,10 @@ impl Desktop {
     fn dismiss_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_delete_chat.is_some() {
             self.pending_delete_chat = None;
+            cx.notify();
+        } else if self.model_menu_open {
+            self.model_menu_open = false;
+            self.input.update(cx, |state, cx| state.focus(window, cx));
             cx.notify();
         } else if self.skill_menu_open {
             self.skill_menu_open = false;
@@ -860,6 +893,7 @@ impl Desktop {
         self.expanded_diff = None;
         self.skill_menu_open = false;
         self.coding_mode_menu_open = false;
+        self.model_menu_open = false;
         self.compact_drawer_open = false;
         self.pending_delete_chat = None;
         self.settings = None;
@@ -944,6 +978,7 @@ impl Desktop {
             self.expanded_diff = None;
             self.skill_menu_open = false;
             self.coding_mode_menu_open = false;
+            self.model_menu_open = false;
             self.error = None;
             let draft = self.chats[self.active].draft.clone();
             self.input.update(cx, |input, cx| {
@@ -1330,6 +1365,7 @@ impl Desktop {
         self.error = None;
         self.skill_menu_open = false;
         self.coding_mode_menu_open = false;
+        self.model_menu_open = false;
         self.run = Some(Run {
             chat: id,
             stop: Some(stop),
@@ -2512,6 +2548,9 @@ impl Desktop {
             .when(self.skill_menu_open && !busy, |composer| {
                 composer.child(self.skill_picker_panel(chat.skill, cx))
             })
+            .when(self.model_menu_open && !busy, |composer| {
+                composer.child(self.model_picker_panel(cx))
+            })
             .when(
                 self.coding_mode_menu_open
                     && chat.skill == Skill::Coding
@@ -2641,6 +2680,7 @@ impl Desktop {
                                                             !view.skill_menu_open;
                                                         if view.skill_menu_open {
                                                             view.coding_mode_menu_open = false;
+                                                            view.model_menu_open = false;
                                                         }
                                                         cx.notify();
                                                     }))
@@ -2700,6 +2740,8 @@ impl Desktop {
                                                                             .coding_mode_menu_open
                                                                         {
                                                                             view.skill_menu_open =
+                                                                                false;
+                                                                            view.model_menu_open =
                                                                                 false;
                                                                         }
                                                                         cx.notify();
@@ -2776,7 +2818,7 @@ impl Desktop {
                                     .when(
                                         chat.skill == Skill::General
                                             && chat.project.is_some()
-                                            && self.provider.profile().is_some()
+                                            && self.provider.is_configured()
                                             && !busy,
                                         |toolbar| {
                                             let enabled = self.chats[self.active].file_tools;
@@ -2813,7 +2855,62 @@ impl Desktop {
                                                     })),
                                             )
                                         },
-                                    ),
+                                    )
+                                    .child({
+                                        let active_label = self.provider.label().to_owned();
+                                        row()
+                                            .id("model-selector")
+                                            .gap_1()
+                                            .px_2()
+                                            .py_1()
+                                            .max_w(px(210.))
+                                            .rounded_lg()
+                                            .border_1()
+                                            .when(self.model_menu_open, |el| {
+                                                el.bg(rgb(PALE))
+                                                    .border_color(rgb(ACCENT))
+                                                    .text_color(rgb(ACCENT))
+                                            })
+                                            .when(!self.model_menu_open, |el| {
+                                                el.bg(rgb(0xfafafd))
+                                                    .border_color(rgb(LINE))
+                                                    .text_color(rgb(INK))
+                                            })
+                                            .when(!busy, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|h| {
+                                                        h.bg(rgb(PALE)).border_color(rgb(ACCENT))
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.toggle_model_menu(window, cx);
+                                                        },
+                                                    ))
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(icon(
+                                                "cpu",
+                                                if self.model_menu_open
+                                                    || self.provider.is_managed()
+                                                {
+                                                    ACCENT
+                                                } else {
+                                                    MUTED
+                                                },
+                                                13.,
+                                            ))
+                                            .child(div().flex_1().min_w_0().truncate().child(active_label))
+                                            .child(icon(
+                                                if self.model_menu_open {
+                                                    "chevron-up"
+                                                } else {
+                                                    "chevron-down"
+                                                },
+                                                MUTED,
+                                                13.,
+                                            ))
+                                    }),
                             )
                             .child(
                                 row()
@@ -3314,7 +3411,11 @@ impl Render for Desktop {
                                     .when(self.run.is_none(), |el| {
                                         el.cursor_pointer().hover(|h| h.bg(rgb(0xe0dcfb))).on_click(
                                             cx.listener(|this, _, window, cx| {
-                                                this.open_settings(window, cx)
+                                                if this.chats[this.active].skill.uses_image_provider() {
+                                                    this.open_settings(window, cx);
+                                                } else {
+                                                    this.toggle_model_menu(window, cx);
+                                                }
                                             }),
                                         )
                                     })

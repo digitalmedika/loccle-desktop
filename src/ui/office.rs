@@ -59,8 +59,9 @@ impl Desktop {
     ) -> Option<impl IntoElement> {
         let excel = chat.skill == Skill::Excel;
         let input = chat.document.as_ref().filter(|i| i.excel == excel);
-        let profile = self.provider.profile();
-        if input.is_none() && profile.is_some() {
+        let configured = self.provider.is_configured();
+        let destination = self.provider.destination().to_owned();
+        if input.is_none() && configured {
             return None;
         }
         Some(
@@ -98,8 +99,8 @@ impl Desktop {
                             ),
                     )
                 })
-                .when_some(profile, |panel, profile| {
-                    let warning = if profile.base_url.starts_with("http:") {
+                .when(configured, |panel| {
+                    let warning = if destination.starts_with("http:") {
                         " (unencrypted HTTP)"
                     } else {
                         ""
@@ -108,10 +109,10 @@ impl Desktop {
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child(format!("Destination · {}{warning}", profile.base_url)),
+                            .child(format!("Destination · {destination}{warning}")),
                     )
                 })
-                .when(profile.is_none(), |panel| {
+                .when(!configured, |panel| {
                     panel.child(
                         div().text_xs().text_color(rgb(MUTED)).child(
                             "Configure a model with tool calling to inspect or edit documents.",

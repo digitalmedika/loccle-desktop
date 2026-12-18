@@ -46,7 +46,7 @@ impl Desktop {
                             }))
                     })),
             )
-            .when(self.provider.profile().is_none(), |panel| {
+            .when(!self.provider.is_configured(), |panel| {
                 panel.child(div().text_xs().text_color(rgb(MUTED)).child(
                     "Configure a model with tool calling to generate PowerPoint decks by prompt.",
                 ))

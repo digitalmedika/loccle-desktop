@@ -238,7 +238,7 @@ impl Desktop {
                         "Chat mode discusses code without file or shell access. Add a Project folder to edit files and run checks.",
                     ),
             ),
-            Some(_) if self.provider.profile().is_none() => Some(
+            Some(_) if !self.provider.is_configured() => Some(
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))

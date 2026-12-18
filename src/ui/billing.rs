@@ -11,13 +11,14 @@ use gpui_kit::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::{ACCENT, Desktop, INK, LINE, MUTED, PALE, column, row};
+use super::{ACCENT, Desktop, INK, LINE, MUTED, PALE, SettingsTab, column, icon, row};
 use crate::{
     auth,
     billing::{
-        self, BillingStatus, QrImageHandle, QrisOrder, TopUpConfig, estimate_credit_usd, format_idr,
+        self, BillingStatus, CloudModel, QrImageHandle, QrisOrder, TopUpConfig,
+        estimate_credit_usd, format_idr,
     },
-    provider::Provider,
+    provider::{Profile, Provider},
 };
 
 pub(super) struct ActiveQrisOrder {
@@ -33,7 +34,7 @@ pub(super) struct BillingState {
     pub checking_order: bool,
     pub regenerating_qr: bool,
     pub status: Option<BillingStatus>,
-    pub cloud_models: Vec<String>,
+    pub cloud_models: Vec<CloudModel>,
     pub amount_input: Entity<InputState>,
     pub active_order: Option<ActiveQrisOrder>,
     pub notice: Option<String>,
@@ -259,6 +260,9 @@ impl Desktop {
                 view.billing.loading_status = false;
                 match result {
                     Ok(status) => {
+                        if !status.models.is_empty() {
+                            view.billing.cloud_models = status.models.clone();
+                        }
                         view.billing.status = Some(status);
                         view.billing.error = None;
                     }
@@ -273,6 +277,15 @@ impl Desktop {
     }
 
     pub(super) fn activate_loccle_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_loccle_cloud_with_model(None, window, cx);
+    }
+
+    pub(super) fn activate_loccle_cloud_with_model(
+        &mut self,
+        desired_model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(session), Ok(auth_config), Ok(billing_config)) = (
             self.session.clone(),
             self.auth_config.clone(),
@@ -288,10 +301,11 @@ impl Desktop {
         self.billing.notice = None;
         cx.notify();
 
-        let previous_model = self
-            .provider
-            .is_managed()
-            .then(|| self.provider.label().to_owned());
+        let previous_model = desired_model.or_else(|| {
+            self.provider
+                .is_managed()
+                .then(|| self.provider.label().to_owned())
+        });
 
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
@@ -304,10 +318,16 @@ impl Desktop {
                             &session,
                         )
                         .await?;
-                        let models =
+                        let models = if !creds.models.is_empty() {
+                            creds.models.clone()
+                        } else {
                             billing::fetch_available_models(&creds.base_url, &creds.api_key)
                                 .await
-                                .unwrap_or_default();
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(CloudModel::from_id)
+                                .collect()
+                        };
                         Ok((creds, models))
                     })
                 })
@@ -322,17 +342,16 @@ impl Desktop {
                         }
                         view.billing.cloud_models = models.clone();
                         let chosen = previous_model
-                            .filter(|m| models.is_empty() || models.contains(m))
-                            .or_else(|| models.first().cloned());
+                            .filter(|m| models.is_empty() || models.iter().any(|cm| cm.id == *m))
+                            .or_else(|| models.first().map(|cm| cm.id.clone()));
 
                         match chosen {
                             Some(model) => {
                                 match Provider::managed(&creds.base_url, &model, creds.api_key) {
                                     Ok(provider) => {
                                         view.provider = provider;
-                                        view.billing.notice = Some(format!(
-                                            "Loccle Cloud aktif dengan model `{model}`."
-                                        ));
+                                        view.billing.notice =
+                                            Some(format!("Loccle Cloud aktif dengan model `{model}`."));
                                     }
                                     Err(err) => {
                                         view.billing.error = Some(err.to_owned());
@@ -355,6 +374,370 @@ impl Desktop {
             });
         })
         .detach();
+    }
+
+    pub(super) fn select_cloud_model_from_picker(
+        &mut self,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_menu_open = false;
+        if let Some(updated) = self.provider.with_managed_model(&model_id) {
+            self.provider = updated;
+            self.error = None;
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        let has_balance = self
+            .billing
+            .status
+            .as_ref()
+            .is_some_and(|s| s.wallet.is_active());
+        if has_balance {
+            self.activate_loccle_cloud_with_model(Some(model_id), window, cx);
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.open_settings(window, cx);
+            self.settings_tab = SettingsTab::LoccleCloud;
+            self.billing.notice = Some(format!(
+                "Top up saldo QRIS terlebih dahulu untuk memakai model `{model_id}` di Loccle Cloud."
+            ));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn configured_byok_profiles(&self) -> Vec<(Profile, &'static str)> {
+        let mut items = Vec::new();
+        if let Some(saved) = &self.profile {
+            items.push((saved.clone(), "BYOK · Saved profile"));
+        }
+        if let Some(env_profile) = self.environment.profile() {
+            let duplicate = items
+                .iter()
+                .any(|(p, _)| p.model == env_profile.model && p.same_endpoint(env_profile));
+            if !duplicate {
+                items.push((env_profile.clone(), "BYOK · Environment"));
+            }
+        }
+        items
+    }
+
+    pub(super) fn select_byok_profile_from_picker(
+        &mut self,
+        profile: Profile,
+        is_environment: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_menu_open = false;
+        if is_environment {
+            self.provider = self.environment.clone();
+        } else {
+            let fallback = if self
+                .provider
+                .profile()
+                .is_some_and(|p| p.same_endpoint(&profile))
+            {
+                &self.provider
+            } else {
+                &self.environment
+            };
+            self.provider = fallback.with_profile(profile, None);
+        }
+        self.error = None;
+        self.input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn model_picker_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let query = self
+            .model_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let active_model = self.provider.label();
+        let is_managed = self.provider.is_managed();
+        let logged_in = self.session.is_some();
+
+        let cloud_matches: Vec<&CloudModel> = if logged_in {
+            self.billing
+                .cloud_models
+                .iter()
+                .filter(|m| {
+                    query.is_empty()
+                        || m.id.to_ascii_lowercase().contains(&query)
+                        || "loccle cloud".contains(&query)
+                        || m.mode
+                            .as_deref()
+                            .is_some_and(|mode| mode.to_ascii_lowercase().contains(&query))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let byok_all = self.configured_byok_profiles();
+        let byok_matches: Vec<(Profile, &'static str)> = byok_all
+            .into_iter()
+            .filter(|(p, label)| {
+                query.is_empty()
+                    || p.model.to_ascii_lowercase().contains(&query)
+                    || p.id.to_ascii_lowercase().contains(&query)
+                    || p.base_url.to_ascii_lowercase().contains(&query)
+                    || label.to_ascii_lowercase().contains(&query)
+                    || "byok".contains(&query)
+            })
+            .collect();
+
+        let mut list = column()
+            .id("model-picker-list")
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .gap_2();
+
+        if logged_in {
+            let balance_label = self
+                .billing
+                .status
+                .as_ref()
+                .map(|s| format!("USD {:.4}", s.wallet.remaining_usd))
+                .unwrap_or_else(|| {
+                    if self.billing.loading_status {
+                        "Memuat…".into()
+                    } else {
+                        "USD 0.0000".into()
+                    }
+                });
+            list = list.child(
+                row()
+                    .justify_between()
+                    .px_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT))
+                            .child("Loccle Cloud"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Saldo: {balance_label}")),
+                    ),
+            );
+
+            if cloud_matches.is_empty() {
+                let empty_msg = if self.billing.loading_status {
+                    "Memuat daftar model Loccle Cloud…"
+                } else if self.billing.cloud_models.is_empty() {
+                    "Belum ada model aktif di Loccle Cloud."
+                } else {
+                    "Tidak ada model Loccle Cloud yang cocok."
+                };
+                list = list.child(div().px_2().py_1().text_xs().text_color(rgb(MUTED)).child(empty_msg));
+            } else {
+                for model in &cloud_matches {
+                    let selected = is_managed && active_model == model.id;
+                    let model_id = model.id.clone();
+                    let pricing = model.pricing_summary();
+                    list = list.child(
+                        row()
+                            .id(SharedString::from(format!("pick-cloud-model-{}", model.id)))
+                            .cursor_pointer()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .when(selected, |el| el.bg(rgb(PALE)).border_color(rgb(ACCENT)))
+                            .when(!selected, |el| {
+                                el.bg(rgb(0xfafafd))
+                                    .border_color(rgb(LINE))
+                                    .hover(|h| h.bg(rgb(0xf3f3f8)).border_color(rgb(0xcbcad8)))
+                            })
+                            .child(icon("cpu", if selected { ACCENT } else { MUTED }, 15.))
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if selected { rgb(ACCENT) } else { rgb(INK) })
+                                            .truncate()
+                                            .child(model.id.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .truncate()
+                                            .child(pricing),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(PALE))
+                                    .text_color(rgb(ACCENT))
+                                    .child("Cloud"),
+                            )
+                            .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_cloud_model_from_picker(model_id.clone(), window, cx);
+                            })),
+                    );
+                }
+            }
+        }
+
+        if !byok_matches.is_empty() {
+            list = list.child(
+                div()
+                    .px_1()
+                    .when(logged_in, |el| el.pt_1())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child("BYOK"),
+            );
+            for (idx, (profile, source_label)) in byok_matches.into_iter().enumerate() {
+                let selected = !is_managed
+                    && self
+                        .provider
+                        .profile()
+                        .is_some_and(|p| p.model == profile.model && p.same_endpoint(&profile));
+                let is_env = source_label.contains("Environment");
+                let subtitle = format!("{source_label} · {} · {}", profile.id, profile.base_url);
+                let chosen_profile = profile.clone();
+                list = list.child(
+                    row()
+                        .id(SharedString::from(format!(
+                            "pick-byok-model-{idx}-{}",
+                            profile.model
+                        )))
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .when(selected, |el| el.bg(rgb(PALE)).border_color(rgb(ACCENT)))
+                        .when(!selected, |el| {
+                            el.bg(rgb(0xfafafd))
+                                .border_color(rgb(LINE))
+                                .hover(|h| h.bg(rgb(0xf3f3f8)).border_color(rgb(0xcbcad8)))
+                        })
+                        .child(icon(
+                            "sliders-horizontal",
+                            if selected { ACCENT } else { MUTED },
+                            15.,
+                        ))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if selected { rgb(ACCENT) } else { rgb(INK) })
+                                        .truncate()
+                                        .child(profile.model.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .truncate()
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(rgb(0xf0f0f5))
+                                .text_color(rgb(MUTED))
+                                .child("BYOK"),
+                        )
+                        .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.select_byok_profile_from_picker(
+                                chosen_profile.clone(),
+                                is_env,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+        } else if !logged_in {
+            list = list.child(
+                row()
+                    .justify_between()
+                    .px_2()
+                    .py_2()
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(
+                        if query.is_empty() {
+                            "Belum ada model BYOK terkonfigurasi. Masuk ke Loccle Cloud atau atur BYOK di Settings."
+                        } else {
+                            "Tidak ada model yang cocok dengan pencarian."
+                        },
+                    ))
+                    .child(
+                        Button::new("picker-open-settings")
+                            .label("Buka Settings")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.model_menu_open = false;
+                                view.open_settings(window, cx);
+                            })),
+                    ),
+            );
+        }
+
+        column()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(white())
+            .shadow_md()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("Pilih model"),
+                    )
+                    .child(
+                        div()
+                            .id("close-model-menu")
+                            .cursor_pointer()
+                            .p_1()
+                            .rounded_md()
+                            .hover(|h| h.bg(rgb(0xf0f0f5)))
+                            .child(icon("x", MUTED, 14.))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.model_menu_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.model_search).aria_label("Search models"))
+            .child(list)
     }
 
     fn create_qris_topup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -674,7 +1057,7 @@ impl Desktop {
                 .billing
                 .status
                 .as_ref()
-                .map(|s| format_idr(s.wallet.remaining_idr_est))
+                .map(|s| format!("USD {:.4}", s.wallet.remaining_usd))
                 .unwrap_or_else(|| {
                     if self.billing.loading_status {
                         "Memuat saldo…".into()
@@ -791,9 +1174,9 @@ impl Desktop {
             }
             Some(session) => {
                 let wallet = self.billing.status.as_ref().map(|s| &s.wallet);
-                let remaining_idr = wallet.map_or(0, |w| w.remaining_idr_est);
                 let remaining_usd = wallet.map_or(0.0, |w| w.remaining_usd);
                 let spend_usd = wallet.map_or(0.0, |w| w.spend_usd);
+                let total_usd = wallet.map_or(0.0, |w| w.total_credited_usd);
                 let is_active = wallet.is_some_and(|w| w.is_active());
 
                 column()
@@ -821,11 +1204,10 @@ impl Desktop {
                                             .text_2xl()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(INK))
-                                            .child(format_idr(remaining_idr)),
+                                            .child(format!("USD {remaining_usd:.4}")),
                                     )
                                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                        "Sisa kredit USD {:.4} · Terpakai USD {:.4}",
-                                        remaining_usd, spend_usd
+                                        "Terpakai USD {spend_usd:.4} · Total USD {total_usd:.4}"
                                     ))),
                             )
                             .child(
@@ -924,22 +1306,21 @@ impl Desktop {
                         "Selama saldo mencukupi, Anda bebas berpindah antar semua model yang aktif di Loccle Cloud.",
                     ))
                     .child(row().flex_wrap().gap_2().children(
-                        self.billing.cloud_models.iter().map(|model_id| {
-                            let selected = self.provider.is_managed() && active_model == *model_id;
-                            let id = model_id.clone();
-                            div()
-                                .id(SharedString::from(format!("cloud-model-{model_id}")))
+                        self.billing.cloud_models.iter().map(|model| {
+                            let selected = self.provider.is_managed() && active_model == model.id;
+                            let id = model.id.clone();
+                            let pricing = model.pricing_summary();
+                            column()
+                                .id(SharedString::from(format!("cloud-model-{}", model.id)))
                                 .cursor_pointer()
                                 .px_3()
-                                .py_1()
+                                .py_2()
                                 .rounded_lg()
                                 .border_1()
-                                .text_xs()
                                 .when(selected, |el| {
                                     el.bg(rgb(PALE))
                                         .border_color(rgb(ACCENT))
                                         .text_color(rgb(ACCENT))
-                                        .font_weight(FontWeight::SEMIBOLD)
                                 })
                                 .when(!selected, |el| {
                                     el.bg(rgb(0xfafafd))
@@ -947,13 +1328,30 @@ impl Desktop {
                                         .text_color(rgb(INK))
                                         .hover(|h| h.bg(rgb(0xf2f2f7)))
                                 })
-                                .child(model_id.clone())
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(model.id.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(pricing),
+                                )
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     if let Some(updated) = view.provider.with_managed_model(&id) {
                                         view.provider = updated;
                                         view.billing.notice =
                                             Some(format!("Model aktif diganti ke `{id}`."));
                                         cx.notify();
+                                    } else {
+                                        view.activate_loccle_cloud_with_model(
+                                            Some(id.clone()),
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 }))
                         }),
@@ -982,10 +1380,8 @@ impl Desktop {
                             .child("Pembayaran QRIS Lunas"),
                     )
                     .child(div().text_sm().text_color(rgb(INK)).child(format!(
-                        "Order {} sebesar {} (+USD {:.4}) telah dikreditkan ke saldo Anda.",
-                        active.order.order_id,
-                        format_idr(active.order.amount_idr),
-                        active.order.credit_usd
+                        "Order {} (+USD {:.4}) telah dikreditkan ke saldo Anda.",
+                        active.order.order_id, active.order.credit_usd
                     )))
                     .child(
                         row()
@@ -1256,11 +1652,12 @@ impl Desktop {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(ord.order_id.clone()),
                                     )
-                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                        "{} (+USD {:.4})",
-                                        format_idr(ord.amount_idr),
-                                        ord.credit_usd
-                                    ))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(format!("+USD {:.4}", ord.credit_usd)),
+                                    ),
                             )
                             .child(
                                 div()

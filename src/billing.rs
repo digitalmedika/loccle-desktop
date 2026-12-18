@@ -114,6 +114,101 @@ pub struct OrderSummary {
     pub created_at: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[allow(dead_code)]
+pub struct CloudModel {
+    pub id: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub input_cost_per_1m_usd: Option<f64>,
+    #[serde(default)]
+    pub output_cost_per_1m_usd: Option<f64>,
+    #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+}
+
+impl CloudModel {
+    pub fn from_id(id: String) -> Self {
+        Self {
+            id,
+            mode: None,
+            input_cost_per_1m_usd: None,
+            output_cost_per_1m_usd: None,
+            max_input_tokens: None,
+            max_output_tokens: None,
+        }
+    }
+
+    pub fn pricing_summary(&self) -> String {
+        let mut parts = Vec::new();
+        match (self.input_cost_per_1m_usd, self.output_cost_per_1m_usd) {
+            (Some(inp), Some(out)) => {
+                parts.push(format!(
+                    "In {} · Out {} / 1M tok",
+                    format_usd_rate(inp),
+                    format_usd_rate(out),
+                ));
+            }
+            (Some(inp), None) => {
+                parts.push(format!("In {} / 1M tok", format_usd_rate(inp)));
+            }
+            (None, Some(out)) => {
+                parts.push(format!("Out {} / 1M tok", format_usd_rate(out)));
+            }
+            (None, None) => {
+                parts.push("Harga per token mengikuti Loccle Cloud".to_owned());
+            }
+        }
+        if let Some(ctx) = self.max_input_tokens.filter(|&n| n >= 1_000) {
+            parts.push(format_context_window(ctx));
+        }
+        parts.join(" · ")
+    }
+}
+
+pub fn format_usd_rate(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        return "$0.00".to_owned();
+    }
+    if usd < 0.01 {
+        let s = format!("{usd:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("${trimmed}")
+    } else if usd < 10.0 {
+        let s = format!("{usd:.3}");
+        let trimmed = s.trim_end_matches('0');
+        let formatted = if trimmed.ends_with('.') {
+            format!("{trimmed}00")
+        } else if trimmed
+            .split_once('.')
+            .is_some_and(|(_, frac)| frac.len() == 1)
+        {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_owned()
+        };
+        format!("${formatted}")
+    } else {
+        format!("${usd:.2}")
+    }
+}
+
+pub fn format_context_window(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M ctx", m.round() as u64)
+        } else {
+            format!("{m:.1}M ctx")
+        }
+    } else {
+        format!("{}K ctx", tokens / 1_000)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[allow(dead_code)]
 pub struct BillingStatus {
@@ -126,6 +221,8 @@ pub struct BillingStatus {
     #[serde(default)]
     pub topup_config: TopUpConfig,
     #[serde(default)]
+    pub models: Vec<CloudModel>,
+    #[serde(default)]
     pub recent_orders: Vec<OrderSummary>,
 }
 
@@ -134,6 +231,8 @@ pub struct RuntimeCredentials {
     pub base_url: String,
     pub api_key: String,
     pub wallet: WalletSummary,
+    #[serde(default)]
+    pub models: Vec<CloudModel>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -601,6 +700,35 @@ mod tests {
             .is_ok()
         );
         assert!(BillingConfig::from_values(|_| None).is_ok());
+    }
+
+    #[test]
+    fn formats_cloud_model_pricing_and_context_cleanly() {
+        let model = CloudModel {
+            id: "deepseek-v4.1-flash:netra".into(),
+            mode: Some("chat".into()),
+            input_cost_per_1m_usd: Some(0.31),
+            output_cost_per_1m_usd: Some(1.21),
+            max_input_tokens: Some(1_000_000),
+            max_output_tokens: Some(65_535),
+        };
+        assert_eq!(
+            model.pricing_summary(),
+            "In $0.31 · Out $1.21 / 1M tok · 1M ctx"
+        );
+
+        let tiny = CloudModel {
+            id: "nano".into(),
+            mode: None,
+            input_cost_per_1m_usd: Some(0.0075),
+            output_cost_per_1m_usd: Some(0.03),
+            max_input_tokens: Some(128_000),
+            max_output_tokens: None,
+        };
+        assert_eq!(
+            tiny.pricing_summary(),
+            "In $0.0075 · Out $0.03 / 1M tok · 128K ctx"
+        );
     }
 
     #[test]

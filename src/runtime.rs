@@ -238,7 +238,7 @@ pub fn start_with_image(
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
-    let is_demo = provider.profile().is_none();
+    let is_demo = !provider.is_configured();
     let tools = match tools {
         RunTools::Office(_)
         | RunTools::Image(_)
