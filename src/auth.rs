@@ -1,4 +1,8 @@
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use serde::Deserialize;
 use tokio::{
@@ -12,7 +16,9 @@ use url::Url;
 use uuid::Uuid;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+const JWT_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
 const EXCHANGE_ERROR: &str = "Appwrite could not create a session. Try again or skip.";
+pub(crate) const USER_AGENT: &str = concat!("LoccleDesktop/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone)]
 pub struct Config {
@@ -101,15 +107,156 @@ fn valid_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone)]
+struct CachedJwt {
+    token: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     #[serde(rename = "$id")]
     _id: String,
     #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
     pub user_name: String,
     #[serde(skip)]
-    _cookie: Option<reqwest::header::HeaderValue>,
+    cookie: Option<reqwest::header::HeaderValue>,
+    #[serde(skip)]
+    jwt_cache: Arc<Mutex<Option<CachedJwt>>>,
+}
+
+#[derive(Deserialize)]
+struct JwtResponse {
+    jwt: String,
+}
+
+impl Session {
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.user_name.trim();
+        if !trimmed.is_empty() {
+            trimmed
+        } else if !self.user_id.trim().is_empty() {
+            self.user_id.trim()
+        } else {
+            "Loccle account"
+        }
+    }
+
+    pub fn invalidate_jwt(&self) {
+        if let Ok(mut guard) = self.jwt_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub async fn create_jwt(&self, config: &Config) -> Result<String, String> {
+        if let Ok(guard) = self.jwt_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.expires_at > Instant::now() + Duration::from_secs(30)
+        {
+            return Ok(cached.token.clone());
+        }
+
+        let Some(cookie) = self.cookie.clone() else {
+            return Err("Appwrite session cookie is unavailable. Sign in again.".into());
+        };
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|_| "Could not initialize HTTP client for Appwrite JWT.".to_owned())?;
+
+        let mut last_err = None;
+        let mut response = None;
+        for attempt in 0..3u64 {
+            match client
+                .post(config.api_url(&["account", "jwt"]))
+                .header("X-Appwrite-Project", &config.project)
+                .header(reqwest::header::COOKIE, cookie.clone())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    response = Some(resp);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
+                    }
+                }
+            }
+        }
+        let response = response.ok_or_else(|| match last_err {
+            Some(err) => format!("Could not reach Appwrite to create an auth token ({err})."),
+            None => "Could not reach Appwrite to create an auth token.".to_owned(),
+        })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let err_kind = response
+                .json::<AppwriteError>()
+                .await
+                .ok()
+                .map(|e| e.kind)
+                .unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err("Your Appwrite session has expired. Please sign in again.".into());
+            }
+            return Err(format!(
+                "Appwrite rejected JWT request (HTTP {status}{}).",
+                if err_kind.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {err_kind}")
+                }
+            ));
+        }
+
+        let payload: JwtResponse = response
+            .json()
+            .await
+            .map_err(|_| "Appwrite returned an unreadable JWT response.".to_owned())?;
+        if payload.jwt.trim().is_empty() {
+            return Err("Appwrite returned an empty JWT.".into());
+        }
+
+        if let Ok(mut guard) = self.jwt_cache.lock() {
+            *guard = Some(CachedJwt {
+                token: payload.jwt.clone(),
+                expires_at: Instant::now() + JWT_CACHE_TTL,
+            });
+        }
+        Ok(payload.jwt)
+    }
+
+    pub async fn logout(&self, config: &Config) {
+        self.invalidate_jwt();
+        let Some(cookie) = self.cookie.clone() else {
+            return;
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .user_agent(USER_AGENT)
+            .build()
+        else {
+            return;
+        };
+        let _ = client
+            .delete(config.api_url(&["account", "sessions", "current"]))
+            .header("X-Appwrite-Project", &config.project)
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await;
+    }
 }
 
 pub fn start(
@@ -308,6 +455,7 @@ async fn exchange(config: &Config, token: &Token) -> Result<Session, &'static st
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
+        .user_agent(USER_AGENT)
         .build()
         .map_err(|_| EXCHANGE_ERROR)?;
     let mut payload = serde_json::json!({ "secret": token.secret });
@@ -356,7 +504,7 @@ async fn exchange(config: &Config, token: &Token) -> Result<Session, &'static st
         .json()
         .await
         .map_err(|_| "Appwrite returned an unreadable session response.")?;
-    session._cookie = cookie;
+    session.cookie = cookie;
     Ok(session)
 }
 
@@ -544,7 +692,54 @@ mod tests {
             }).await.unwrap();
             mock.await.unwrap();
             assert_eq!(session.user_name, "Test User");
-            assert!(session._cookie.unwrap().is_sensitive());
+            assert!(session.cookie.as_ref().unwrap().is_sensitive());
+        });
+    }
+
+    #[test]
+    fn creates_and_caches_appwrite_jwt_using_session_cookie() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let config = config(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
+            let mock = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = std::str::from_utf8(&buf[..n]).unwrap().to_ascii_lowercase();
+                assert!(req.starts_with("post /v1/account/jwt http/1.1\r\n"));
+                assert!(req.contains("\r\nx-appwrite-project: test-project\r\n"));
+                assert!(req.contains("\r\ncookie: a_session_test-project=session-value\r\n"));
+                let body = r#"{"jwt":"eyJhbGciOiJIUzI1NiJ9.test.sig"}"#;
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let mut cookie =
+                reqwest::header::HeaderValue::from_static("a_session_test-project=session-value");
+            cookie.set_sensitive(true);
+            let session = Session {
+                _id: "sess-1".into(),
+                user_id: "usr-1".into(),
+                user_name: "Alice".into(),
+                cookie: Some(cookie),
+                jwt_cache: Arc::new(Mutex::new(None)),
+            };
+            let jwt1 = session.create_jwt(&config).await.unwrap();
+            let jwt2 = session.create_jwt(&config).await.unwrap();
+            mock.await.unwrap();
+            assert_eq!(jwt1, "eyJhbGciOiJIUzI1NiJ9.test.sig");
+            assert_eq!(jwt2, jwt1);
         });
     }
 }

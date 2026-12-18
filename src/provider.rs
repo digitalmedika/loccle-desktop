@@ -9,12 +9,19 @@ pub enum Provider {
     #[default]
     Demo,
     Configured(Arc<Settings>),
+    Managed(Arc<ManagedSettings>),
     Invalid(&'static str),
 }
 
 pub struct Settings {
     profile: Profile,
     key: Option<String>,
+}
+
+pub struct ManagedSettings {
+    base_url: String,
+    model: String,
+    key: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,6 +118,52 @@ impl Provider {
         }
     }
 
+    pub fn managed(base_url: &str, model: &str, key: String) -> Result<Self, &'static str> {
+        let model = model.trim();
+        let key = key.trim().to_owned();
+        if model.is_empty() {
+            return Err("Select a Loccle Cloud model.");
+        }
+        if key.is_empty() {
+            return Err("Loccle Cloud virtual key is missing.");
+        }
+        let url = Url::parse(base_url.trim()).map_err(|_| "Invalid Loccle Cloud base URL.")?;
+        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("Loccle Cloud base URL must use HTTPS.");
+        }
+        Ok(Self::Managed(Arc::new(ManagedSettings {
+            base_url: url.as_str().trim_end_matches('/').to_owned(),
+            model: model.to_owned(),
+            key,
+        })))
+    }
+
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed(_))
+    }
+
+    pub fn with_managed_model(&self, model: &str) -> Option<Self> {
+        let Self::Managed(managed) = self else {
+            return None;
+        };
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        Some(Self::Managed(Arc::new(ManagedSettings {
+            base_url: managed.base_url.clone(),
+            model: model.to_owned(),
+            key: managed.key.clone(),
+        })))
+    }
+
     pub fn with_profile(&self, profile: Profile, key: Option<String>) -> Self {
         let key = key.or_else(|| match self {
             Self::Configured(settings) if settings.profile.same_endpoint(&profile) => {
@@ -129,14 +182,18 @@ impl Provider {
     }
 
     pub fn destination(&self) -> &str {
-        self.profile()
-            .map_or("Local demo", |profile| profile.base_url.as_str())
+        match self {
+            Self::Demo | Self::Invalid(_) => "Local demo",
+            Self::Configured(s) => s.profile.base_url.as_str(),
+            Self::Managed(_) => "Loccle Cloud",
+        }
     }
 
     pub fn label(&self) -> &str {
         match self {
             Self::Demo => "Demo model",
             Self::Configured(s) => &s.profile.model,
+            Self::Managed(m) => &m.model,
             Self::Invalid(_) => "Configuration error",
         }
     }
@@ -148,6 +205,7 @@ impl Provider {
                 "HTTP connection · Messages and credentials are sent unencrypted."
             }
             Self::Configured(_) => "Start a conversation with your configured model.",
+            Self::Managed(_) => "Connected to Loccle Cloud · Usage is deducted from your balance.",
             Self::Invalid(message) => message,
         }
     }
@@ -164,6 +222,13 @@ impl Provider {
                 model_id: s.profile.model.clone(),
                 base_url: Some(s.profile.base_url.clone()),
                 api_key: s.key.clone(),
+                ..Default::default()
+            }),
+            Self::Managed(m) => Ok(AgentConfig {
+                provider_id: "openai-compatible".into(),
+                model_id: m.model.clone(),
+                base_url: Some(m.base_url.clone()),
+                api_key: Some(m.key.clone()),
                 ..Default::default()
             }),
             Self::Invalid(message) => Err(message),
@@ -243,6 +308,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn managed_provider_isolates_virtual_key_from_custom_profiles() {
+        let managed = Provider::managed(
+            "https://api.loccle.com/v1",
+            "gpt-4.1-mini",
+            "sk-virt-123".into(),
+        )
+        .unwrap();
+        assert!(managed.is_managed());
+        assert_eq!(managed.destination(), "Loccle Cloud");
+        assert_eq!(managed.label(), "gpt-4.1-mini");
+        assert!(managed.profile().is_none());
+
+        let switched = managed.with_managed_model("claude-sonnet").unwrap();
+        assert_eq!(switched.label(), "claude-sonnet");
+        assert_eq!(
+            switched.config().unwrap().api_key.as_deref(),
+            Some("sk-virt-123")
+        );
+
+        let custom = Profile::new(
+            "openai-compatible",
+            "local-model",
+            "https://api.loccle.com/v1",
+        )
+        .unwrap();
+        let after_byok = managed.with_profile(custom, None);
+        assert!(!after_byok.is_managed());
+        assert!(after_byok.config().unwrap().api_key.is_none());
     }
 
     #[test]

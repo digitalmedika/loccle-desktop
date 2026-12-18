@@ -29,6 +29,7 @@ base64 = "0.23"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream", "rustls"] }
 httparse = "1.10"
 open = "5.4"
+qrcode = { version = "0.14", default-features = false }
 
 [profile.dev]
 debug = 0

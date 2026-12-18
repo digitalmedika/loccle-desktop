@@ -14,7 +14,6 @@ pub struct Startup {
     config: Result<auth::Config, &'static str>,
     pending: Option<DropGuard>,
     error: Option<&'static str>,
-    _session: Option<auth::Session>,
 }
 
 impl Startup {
@@ -24,13 +23,19 @@ impl Startup {
             config: auth::Config::load(),
             pending: None,
             error: None,
-            _session: None,
         }
     }
 
-    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn enter(
+        &mut self,
+        session: Option<auth::Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending = None;
-        self.desktop = Some(cx.new(|cx| Desktop::new(window, cx, Provider::load())));
+        let auth_config = self.config.clone();
+        self.desktop =
+            Some(cx.new(|cx| Desktop::new(window, cx, Provider::load(), auth_config, session)));
         cx.notify();
     }
 
@@ -55,11 +60,11 @@ impl Startup {
                 view.pending = None;
                 match result {
                     Ok(session) => {
-                        if !session.user_name.trim().is_empty() {
-                            window.set_window_title(&format!("Loccle — {}", session.user_name));
+                        let name = session.display_name().to_owned();
+                        if !name.is_empty() {
+                            window.set_window_title(&format!("Loccle — {name}"));
                         }
-                        view._session = Some(session);
-                        view.enter(window, cx);
+                        view.enter(Some(session), window, cx);
                     }
                     Err(error) => {
                         view.error = Some(error);
@@ -112,7 +117,7 @@ impl Render for Startup {
                                     ),
                             )
                             .child(Button::new("startup-skip").label("Skip").on_click(
-                                cx.listener(|view, _, window, cx| view.enter(window, cx)),
+                                cx.listener(|view, _, window, cx| view.enter(None, window, cx)),
                             )),
                     )
                     .when(waiting, |el| {

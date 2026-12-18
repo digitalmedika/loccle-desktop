@@ -1,3 +1,4 @@
+mod billing;
 mod coding;
 mod images;
 mod login;
@@ -548,12 +549,25 @@ impl ProviderForm {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    LoccleCloud,
+    Byok,
+}
+
 pub struct Desktop {
     image_provider: Result<ImageProvider, &'static str>,
     provider: Provider,
     environment: Provider,
     profile: Option<Profile>,
     settings: Option<ProviderForm>,
+    settings_tab: SettingsTab,
+    auth_config: Result<crate::auth::Config, &'static str>,
+    billing_config: Result<crate::billing::BillingConfig, &'static str>,
+    session: Option<crate::auth::Session>,
+    login_pending: Option<tokio_util::sync::DropGuard>,
+    billing: billing::BillingState,
     importing: Option<usize>,
     exporting: bool,
     preview: Option<uuid::Uuid>,
@@ -580,7 +594,13 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, provider: Provider) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        provider: Provider,
+        auth_config: Result<crate::auth::Config, &'static str>,
+        session: Option<crate::auth::Session>,
+    ) -> Self {
         let (storage, workspace, storage_error) = match Storage::open() {
             Ok(storage) => {
                 let _ = storage.cleanup_stale_staging();
@@ -609,7 +629,14 @@ impl Desktop {
                 Some(format!("History storage unavailable. {error}")),
             ),
         };
-        Self::with_workspace(window, cx, provider, workspace, storage, storage_error)
+        let mut desktop =
+            Self::with_workspace(window, cx, provider, workspace, storage, storage_error);
+        desktop.auth_config = auth_config;
+        desktop.session = session;
+        if desktop.session.is_some() {
+            desktop.refresh_billing_status(cx);
+        }
+        desktop
     }
 
     fn with_workspace(
@@ -676,11 +703,18 @@ impl Desktop {
                 Err(error) => Provider::Invalid(error),
             },
         );
+        let billing = billing::BillingState::new(window, cx);
         Self {
             provider,
             environment,
             profile: workspace.profile,
             settings: None,
+            settings_tab: SettingsTab::LoccleCloud,
+            auth_config: crate::auth::Config::load(),
+            billing_config: crate::billing::BillingConfig::load(),
+            session: None,
+            login_pending: None,
+            billing,
             image_provider: ImageProvider::load(),
             importing: None,
             exporting: false,
@@ -736,7 +770,12 @@ impl Desktop {
         self.coding_mode_menu_open = false;
         self.compact_drawer_open = false;
         self.settings = Some(ProviderForm::new(window, cx, self.provider.profile()));
+        self.settings_tab = SettingsTab::LoccleCloud;
+        self.billing.error = None;
         cx.notify();
+        if self.session.is_some() {
+            self.refresh_billing_status(cx);
+        }
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -768,6 +807,7 @@ impl Desktop {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
+        self.billing.stop_polling();
         self.input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
@@ -823,6 +863,7 @@ impl Desktop {
         self.compact_drawer_open = false;
         self.pending_delete_chat = None;
         self.settings = None;
+        self.billing.stop_polling();
         self.error = None;
         let draft = self.chats[index].draft.clone();
         self.input.update(cx, |input, cx| {
@@ -879,9 +920,12 @@ impl Desktop {
             self.chats[self.active].draft = self.input.read(cx).value().to_string();
         }
         let motion_store = self.storage.as_ref().map(Storage::motion);
-        let Some((removed, active_changed)) =
-            remove_chat_with_cleanup(&mut self.chats, &mut self.active, index, motion_store.as_ref())
-        else {
+        let Some((removed, active_changed)) = remove_chat_with_cleanup(
+            &mut self.chats,
+            &mut self.active,
+            index,
+            motion_store.as_ref(),
+        ) else {
             return;
         };
         if let Some(playing) = self.playing_motion
@@ -1423,7 +1467,16 @@ impl Desktop {
                             Update::Stopped => turn.interrupt(if remote_image {
                                 "Stopped locally. The image provider may still finish the request."
                             } else { "Stopped" }.into()),
-                            Update::Error(e) => turn.interrupt(e),
+                            Update::Error(e) => {
+                                let message = if this.provider.is_managed()
+                                    && crate::billing::is_budget_exceeded_error(&e)
+                                {
+                                    "Saldo Loccle Cloud Anda telah habis. Buka Settings → Loccle Cloud untuk Top Up QRIS, atau beralih ke Settings → BYOK.".to_owned()
+                                } else {
+                                    e
+                                };
+                                turn.interrupt(message);
+                            }
                             Update::Done(history) => {
                                 turn.messages = history.into_iter().skip(history_len).collect();
                                 turn.streaming.clear();
@@ -1433,6 +1486,9 @@ impl Desktop {
                         chat.scroll.scroll_to_bottom();
                         if done {
                             this.run = None;
+                            if this.provider.is_managed() && this.session.is_some() {
+                                this.refresh_billing_status(cx);
+                            }
                         }
                         if done || artifact_ready {
                             this.save(cx);
@@ -1456,8 +1512,10 @@ impl Desktop {
             && self.chats[0].turns.is_empty()
             && self.chats[0].project.is_none()
             && self.chats[0].draft.is_empty();
-        let can_delete =
-            self.run.is_none() && self.importing.is_none() && !self.exporting && !is_sole_empty_chat;
+        let can_delete = self.run.is_none()
+            && self.importing.is_none()
+            && !self.exporting
+            && !is_sole_empty_chat;
         row()
             .gap_1()
             .px_2()
@@ -1494,9 +1552,9 @@ impl Desktop {
                         .rounded_sm()
                         .hover(|h| h.bg(rgb(0xfde8ea)))
                         .child(icon("trash", MUTED, 14.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.request_delete_chat(id, cx)
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.request_delete_chat(id, cx)),
+                        ),
                 )
             })
     }
@@ -1672,7 +1730,7 @@ impl Desktop {
                                 },
                                 15.,
                             ))
-                            .child(div().flex_1().child("Provider settings"))
+                            .child(div().flex_1().child("Settings"))
                             .when(self.run.is_none(), |el| {
                                 el.on_click(
                                     cx.listener(|this, _, window, cx| {
@@ -1709,7 +1767,9 @@ impl Desktop {
         }
 
         let current_provider_id = form.id.read(cx).value().trim().to_owned();
-        let source_badge = if self.profile.is_some() {
+        let source_badge = if self.provider.is_managed() {
+            "Loccle Cloud"
+        } else if self.profile.is_some() {
             "Saved profile"
         } else if self.provider.profile().is_some() {
             "Environment"
@@ -1802,7 +1862,7 @@ impl Desktop {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Provider settings"),
+                                    .child("Settings"),
                             ),
                     )
                     .child(
@@ -1816,259 +1876,387 @@ impl Desktop {
                             .child(source_badge),
                     ),
             )
-            .child(
-                column()
-                    .id("provider-settings")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .items_center()
-                    .py_8()
-                    .px_6()
-                    .gap_5()
-                    .child(
-                        column()
-                            .w_full()
-                            .max_w(px(600.))
-                            .bg(white())
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .shadow_xs()
-                            .p_5()
-                            .gap_4()
-                            .child(
-                                row()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .p_2()
-                                            .rounded_lg()
-                                            .bg(rgb(PALE))
-                                            .child(icon("cpu", ACCENT, 18.)),
-                                    )
-                                    .child(
-                                        column()
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Chat model provider"),
-                                            )
-                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                                "Used for chat, local image edits, Motion, Office, and Coding.",
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                column()
-                                    .gap_2()
-                                    .child(field("Provider ID", None, &form.id))
-                                    .child(row().flex_wrap().gap_1().children(
-                                        loccle::llms::SUPPORTED_PROVIDERS.iter().map(|&pid| {
-                                            let selected = current_provider_id == pid;
-                                            let id_input = form_id_entity.clone();
+            .child({
+                let cloud_active = self.settings_tab == SettingsTab::LoccleCloud;
+                let byok_active = self.settings_tab == SettingsTab::Byok;
+                let cloud_sub = self.cloud_sub_label();
+                let byok_sub = if self.profile.is_some() {
+                    "Saved profile"
+                } else if self.provider.profile().is_some() {
+                    "Environment"
+                } else {
+                    "Custom provider"
+                };
+
+                let nav_item = |id: &'static str,
+                                label: &'static str,
+                                subtitle: String,
+                                icon_name: &'static str,
+                                active: bool,
+                                tab: SettingsTab| {
+                    row()
+                        .id(id)
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .gap_2()
+                        .when(active, |el| {
+                            el.bg(rgb(PALE))
+                                .text_color(rgb(ACCENT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |el| {
+                            el.text_color(rgb(INK)).hover(|h| h.bg(rgb(0xf2f2f7)))
+                        })
+                        .child(icon(icon_name, if active { ACCENT } else { MUTED }, 15.))
+                        .child(
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().truncate().child(label))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
+                                        .child(subtitle),
+                                ),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.settings_tab = tab;
+                            if tab == SettingsTab::LoccleCloud && view.session.is_some() {
+                                view.refresh_billing_status(cx);
+                            }
+                            cx.notify();
+                        }))
+                };
+
+                let sub_sidebar = if self.narrow_window {
+                    row()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .bg(white())
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .gap_2()
+                        .child(
+                            div().flex_1().child(nav_item(
+                                "settings-tab-cloud",
+                                "Loccle Cloud",
+                                cloud_sub,
+                                "cpu",
+                                cloud_active,
+                                SettingsTab::LoccleCloud,
+                            )),
+                        )
+                        .child(
+                            div().flex_1().child(nav_item(
+                                "settings-tab-byok",
+                                "BYOK",
+                                byok_sub.to_owned(),
+                                "sliders-horizontal",
+                                byok_active,
+                                SettingsTab::Byok,
+                            )),
+                        )
+                        .into_any_element()
+                } else {
+                    column()
+                        .w(px(210.))
+                        .flex_none()
+                        .h_full()
+                        .p_3()
+                        .gap_1()
+                        .bg(white())
+                        .border_r_1()
+                        .border_color(rgb(LINE))
+                        .child(nav_item(
+                            "settings-tab-cloud",
+                            "Loccle Cloud",
+                            cloud_sub,
+                            "cpu",
+                            cloud_active,
+                            SettingsTab::LoccleCloud,
+                        ))
+                        .child(nav_item(
+                            "settings-tab-byok",
+                            "BYOK",
+                            byok_sub.to_owned(),
+                            "sliders-horizontal",
+                            byok_active,
+                            SettingsTab::Byok,
+                        ))
+                        .into_any_element()
+                };
+
+                let body = if cloud_active {
+                    self.billing_tab_content(cx).into_any_element()
+                } else {
+                    column()
+                        .id("provider-settings")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .items_center()
+                        .py_8()
+                        .px_6()
+                        .gap_5()
+                        .child(
+                            column()
+                                .w_full()
+                                .max_w(px(600.))
+                                .bg(white())
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .shadow_xs()
+                                .p_5()
+                                .gap_4()
+                                .child(
+                                    row()
+                                        .gap_3()
+                                        .child(
                                             div()
-                                                .id(SharedString::from(format!("pid-{pid}")))
+                                                .p_2()
+                                                .rounded_lg()
+                                                .bg(rgb(PALE))
+                                                .child(icon("cpu", ACCENT, 18.)),
+                                        )
+                                        .child(
+                                            column()
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("BYOK · Chat model provider"),
+                                                )
+                                                .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                                    "Use your own API key or local provider for chat, local image edits, Motion, Office, and Coding.",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    column()
+                                        .gap_2()
+                                        .child(field("Provider ID", None, &form.id))
+                                        .child(row().flex_wrap().gap_1().children(
+                                            loccle::llms::SUPPORTED_PROVIDERS.iter().map(|&pid| {
+                                                let selected = current_provider_id == pid;
+                                                let id_input = form_id_entity.clone();
+                                                div()
+                                                    .id(SharedString::from(format!("pid-{pid}")))
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .when(selected, |el| {
+                                                        el.bg(rgb(PALE))
+                                                            .border_color(rgb(ACCENT))
+                                                            .text_color(rgb(ACCENT))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!selected, |el| {
+                                                        el.bg(rgb(0xfafafd))
+                                                            .border_color(rgb(LINE))
+                                                            .text_color(rgb(MUTED))
+                                                            .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                    })
+                                                    .child(pid)
+                                                    .on_click(cx.listener(
+                                                        move |_, _, window, cx| {
+                                                            id_input.update(cx, |state, cx| {
+                                                                state.set_value(pid, window, cx);
+                                                            });
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                            }),
+                                        )),
+                                )
+                                .child(field(
+                                    "API base URL",
+                                    Some("Base endpoint URL without /chat/completions. Prefer HTTPS."),
+                                    &form.base_url,
+                                ))
+                                .child(field("Model ID", None, &form.model))
+                                .child(field(
+                                    "API key for this launch",
+                                    Some("Leave blank to keep an existing key for this provider and URL. Set PROVIDER_API_KEY in .env to keep it across launches."),
+                                    &form.key,
+                                ))
+                                .when_some(form.error, |panel, error| {
+                                    panel.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .bg(rgb(0xffeeee))
+                                            .text_xs()
+                                            .text_color(rgb(0x991b1b))
+                                            .child(error),
+                                    )
+                                })
+                                .child(
+                                    row()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(rgb(0xf0f0f5))
+                                        .justify_between()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            row()
+                                                .gap_2()
+                                                .child(
+                                                    row()
+                                                        .id("save-provider")
+                                                        .cursor_pointer()
+                                                        .gap_1()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_lg()
+                                                        .border_1()
+                                                        .border_color(rgb(ACCENT))
+                                                        .bg(rgb(ACCENT))
+                                                        .hover(|h| {
+                                                            h.bg(rgb(0x5146b8))
+                                                                .border_color(rgb(0x5146b8))
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(white())
+                                                        .child(icon("check", 0xffffff, 14.))
+                                                        .child("Save profile")
+                                                        .on_click(cx.listener(
+                                                            |view, _, window, cx| {
+                                                                view.save_provider(window, cx)
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("cancel-settings")
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_lg()
+                                                        .border_1()
+                                                        .border_color(rgb(LINE))
+                                                        .bg(rgb(0xfafafd))
+                                                        .hover(|h| h.bg(rgb(0xf0f0f5)))
+                                                        .text_xs()
+                                                        .text_color(rgb(INK))
+                                                        .child("Cancel")
+                                                        .on_click(cx.listener(
+                                                            |view, _, window, cx| {
+                                                                view.close_settings(window, cx)
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            row()
+                                                .id("use-environment")
                                                 .cursor_pointer()
+                                                .gap_1()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_lg()
+                                                .hover(|h| h.bg(rgb(0xf0f0f5)))
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child(icon("rotate-ccw", MUTED, 13.))
+                                                .child("Use environment")
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.use_environment(window, cx)
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            column()
+                                .w_full()
+                                .max_w(px(600.))
+                                .bg(white())
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .p_5()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .mb_1()
+                                        .child("Services & local capabilities"),
+                                )
+                                .child(status_row("Image provider", img_ok, img_detail))
+                                .children(local_deps.into_iter().map(|dep| {
+                                    let detail = match dep.guidance {
+                                        Some(guide) => format!("{} — {guide}", dep.detail),
+                                        None => dep.detail,
+                                    };
+                                    status_row(dep.name, dep.available, detail)
+                                })),
+                        )
+                        .child(
+                            column()
+                                .w_full()
+                                .max_w(px(600.))
+                                .bg(white())
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .p_5()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .mb_1()
+                                        .child(icon("keyboard", ACCENT, 15.))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Keyboard shortcuts"),
+                                        ),
+                                )
+                                .children(shortcuts.into_iter().map(|(keys, desc)| {
+                                    row()
+                                        .justify_between()
+                                        .py_0p5()
+                                        .text_xs()
+                                        .child(div().text_color(rgb(MUTED)).child(desc))
+                                        .child(
+                                            div()
                                                 .px_2()
                                                 .py_0p5()
                                                 .rounded_md()
+                                                .bg(rgb(0xf6f6fa))
                                                 .border_1()
-                                                .text_xs()
-                                                .when(selected, |el| {
-                                                    el.bg(rgb(PALE))
-                                                        .border_color(rgb(ACCENT))
-                                                        .text_color(rgb(ACCENT))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                })
-                                                .when(!selected, |el| {
-                                                    el.bg(rgb(0xfafafd))
-                                                        .border_color(rgb(LINE))
-                                                        .text_color(rgb(MUTED))
-                                                        .hover(|h| h.bg(rgb(0xf2f2f7)))
-                                                })
-                                                .child(pid)
-                                                .on_click(cx.listener(
-                                                    move |_, _, window, cx| {
-                                                        id_input.update(cx, |state, cx| {
-                                                            state.set_value(pid, window, cx);
-                                                        });
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                        }),
-                                    )),
-                            )
-                            .child(field(
-                                "API base URL",
-                                Some("Base endpoint URL without /chat/completions. Prefer HTTPS."),
-                                &form.base_url,
-                            ))
-                            .child(field("Model ID", None, &form.model))
-                            .child(field(
-                                "API key for this launch",
-                                Some("Leave blank to keep an existing key for this provider and URL. Set PROVIDER_API_KEY in .env to keep it across launches."),
-                                &form.key,
-                            ))
-                            .when_some(form.error, |panel, error| {
-                                panel.child(
-                                    div()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .bg(rgb(0xffeeee))
-                                        .text_xs()
-                                        .text_color(rgb(0x991b1b))
-                                        .child(error),
-                                )
-                            })
-                            .child(
-                                row()
-                                    .pt_3()
-                                    .border_t_1()
-                                    .border_color(rgb(0xf0f0f5))
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        row()
-                                            .gap_2()
-                                            .child(
-                                                row()
-                                                    .id("save-provider")
-                                                    .cursor_pointer()
-                                                    .gap_1()
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded_lg()
-                                                    .border_1()
-                                                    .border_color(rgb(ACCENT))
-                                                    .bg(rgb(ACCENT))
-                                                    .hover(|h| {
-                                                        h.bg(rgb(0x5146b8))
-                                                            .border_color(rgb(0x5146b8))
-                                                    })
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(white())
-                                                    .child(icon("check", 0xffffff, 14.))
-                                                    .child("Save profile")
-                                                    .on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.save_provider(window, cx)
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("cancel-settings")
-                                                    .cursor_pointer()
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded_lg()
-                                                    .border_1()
-                                                    .border_color(rgb(LINE))
-                                                    .bg(rgb(0xfafafd))
-                                                    .hover(|h| h.bg(rgb(0xf0f0f5)))
-                                                    .text_xs()
-                                                    .text_color(rgb(INK))
-                                                    .child("Cancel")
-                                                    .on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.close_settings(window, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        row()
-                                            .id("use-environment")
-                                            .cursor_pointer()
-                                            .gap_1()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_lg()
-                                            .hover(|h| h.bg(rgb(0xf0f0f5)))
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(icon("rotate-ccw", MUTED, 13.))
-                                            .child("Use environment")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.use_environment(window, cx)
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        column()
-                            .w_full()
-                            .max_w(px(600.))
-                            .bg(white())
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .p_5()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .mb_1()
-                                    .child("Services & local capabilities"),
-                            )
-                            .child(status_row("Image provider", img_ok, img_detail))
-                            .children(local_deps.into_iter().map(|dep| {
-                                let detail = match dep.guidance {
-                                    Some(guide) => format!("{} — {guide}", dep.detail),
-                                    None => dep.detail,
-                                };
-                                status_row(dep.name, dep.available, detail)
-                            })),
-                    )
-                    .child(
-                        column()
-                            .w_full()
-                            .max_w(px(600.))
-                            .bg(white())
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .p_5()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .mb_1()
-                                    .child(icon("keyboard", ACCENT, 15.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Keyboard shortcuts"),
-                                    ),
-                            )
-                            .children(shortcuts.into_iter().map(|(keys, desc)| {
-                                row()
-                                    .justify_between()
-                                    .py_0p5()
-                                    .text_xs()
-                                    .child(div().text_color(rgb(MUTED)).child(desc))
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(rgb(0xf6f6fa))
-                                            .border_1()
-                                            .border_color(rgb(LINE))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(INK))
-                                            .child(keys),
-                                    )
-                            })),
-                    ),
-            )
+                                                .border_color(rgb(LINE))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(INK))
+                                                .child(keys),
+                                        )
+                                })),
+                        )
+                        .into_any_element()
+                };
+
+                div()
+                    .flex()
+                    .when(self.narrow_window, |el| el.flex_col())
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(sub_sidebar)
+                    .child(body)
+            })
     }
 
     fn respond_to_approval(&mut self, allowed: bool, cx: &mut Context<Self>) {
@@ -2811,9 +2999,9 @@ impl Desktop {
                                 Button::new("cancel-delete-chat")
                                     .ghost()
                                     .label("Batal")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_delete_chat(cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.cancel_delete_chat(cx)),
+                                    ),
                             )
                             .child(
                                 div()
