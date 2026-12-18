@@ -90,7 +90,7 @@ fn main() -> std::process::ExitCode {
         };
         let window = gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Loccle");
-            cx.new(|_| ui::Startup::new())
+            cx.new(|cx| ui::Startup::new(window, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(error) = window.await {

@@ -634,7 +634,7 @@ impl Desktop {
         desktop.auth_config = auth_config;
         desktop.session = session;
         if desktop.session.is_some() {
-            desktop.refresh_billing_status(cx);
+            desktop.validate_restored_session(window, cx);
         }
         desktop
     }

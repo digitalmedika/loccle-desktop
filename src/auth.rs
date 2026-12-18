@@ -1,10 +1,13 @@
 use std::{
+    fs,
+    io::Write,
     net::Ipv4Addr,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -18,6 +21,7 @@ use uuid::Uuid;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 const JWT_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
 const EXCHANGE_ERROR: &str = "Appwrite could not create a session. Try again or skip.";
+const KEYRING_SERVICE: &str = "loccle-desktop";
 pub(crate) const USER_AGENT: &str = concat!("LoccleDesktop/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone)]
@@ -133,6 +137,161 @@ struct JwtResponse {
     jwt: String,
 }
 
+#[derive(Deserialize)]
+struct AccountResponse {
+    #[serde(rename = "$id")]
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionValidationError {
+    Expired,
+    Network(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSession {
+    endpoint: String,
+    project: String,
+    id: String,
+    user_id: String,
+    user_name: String,
+    cookie: String,
+}
+
+fn keyring_account(config: &Config) -> String {
+    format!("appwrite-session:{}", config.project)
+}
+
+fn fallback_session_path() -> Option<PathBuf> {
+    crate::storage::default_data_dir()
+        .ok()
+        .map(|dir| dir.join("session.json"))
+}
+
+fn write_fallback_session(path: &Path, json: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Invalid session path"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(json.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn parse_stored_session(config: &Config, json: &str) -> Option<Session> {
+    let stored: StoredSession = serde_json::from_str(json).ok()?;
+    if stored.endpoint != config.endpoint.as_str()
+        || stored.project != config.project
+        || stored.cookie.trim().is_empty()
+    {
+        return None;
+    }
+    let mut cookie = reqwest::header::HeaderValue::from_str(&stored.cookie).ok()?;
+    cookie.set_sensitive(true);
+    Some(Session {
+        _id: stored.id,
+        user_id: stored.user_id,
+        user_name: stored.user_name,
+        cookie: Some(cookie),
+        jwt_cache: Arc::new(Mutex::new(None)),
+    })
+}
+
+fn keyring_set(account: String, secret: String) -> bool {
+    std::thread::spawn(move || {
+        keyring::Entry::new(KEYRING_SERVICE, &account)
+            .and_then(|entry| entry.set_password(&secret))
+            .is_ok()
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+fn keyring_get(account: String) -> Option<String> {
+    std::thread::spawn(move || {
+        keyring::Entry::new(KEYRING_SERVICE, &account)
+            .and_then(|entry| entry.get_password())
+            .ok()
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+fn keyring_delete(account: String) {
+    let _ = std::thread::spawn(move || {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account) {
+            let _ = entry.delete_credential();
+        }
+    })
+    .join();
+}
+
+pub fn save_session(config: &Config, session: &Session) {
+    let Some(cookie) = session
+        .cookie
+        .as_ref()
+        .and_then(|c| c.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let stored = StoredSession {
+        endpoint: config.endpoint.as_str().to_owned(),
+        project: config.project.clone(),
+        id: session._id.clone(),
+        user_id: session.user_id.clone(),
+        user_name: session.user_name.clone(),
+        cookie: cookie.to_owned(),
+    };
+    let Ok(json) = serde_json::to_string(&stored) else {
+        return;
+    };
+
+    if keyring_set(keyring_account(config), json.clone()) {
+        if let Some(path) = fallback_session_path() {
+            let _ = fs::remove_file(path);
+        }
+        return;
+    }
+
+    if let Some(path) = fallback_session_path() {
+        let _ = write_fallback_session(&path, &json);
+    }
+}
+
+pub fn load_stored_session(config: &Config) -> Option<Session> {
+    if let Some(json) = keyring_get(keyring_account(config))
+        && let Some(session) = parse_stored_session(config, &json)
+    {
+        return Some(session);
+    }
+
+    let path = fallback_session_path()?;
+    let json = fs::read_to_string(path).ok()?;
+    parse_stored_session(config, &json)
+}
+
+pub fn clear_stored_session(config: &Config) {
+    keyring_delete(keyring_account(config));
+    if let Some(path) = fallback_session_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 impl Session {
     pub fn display_name(&self) -> &str {
         let trimmed = self.user_name.trim();
@@ -149,6 +308,72 @@ impl Session {
         if let Ok(mut guard) = self.jwt_cache.lock() {
             *guard = None;
         }
+    }
+
+    pub async fn validate(&self, config: &Config) -> Result<Session, SessionValidationError> {
+        let Some(cookie) = self.cookie.clone() else {
+            return Err(SessionValidationError::Expired);
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|e| SessionValidationError::Network(e.to_string()))?;
+
+        let mut last_err = None;
+        let mut response = None;
+        for attempt in 0..2u64 {
+            match client
+                .get(config.api_url(&["account"]))
+                .header("X-Appwrite-Project", &config.project)
+                .header(reqwest::header::COOKIE, cookie.clone())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    response = Some(resp);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+            }
+        }
+        let response = response.ok_or_else(|| {
+            SessionValidationError::Network(
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Could not reach Appwrite.".into()),
+            )
+        })?;
+
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(SessionValidationError::Expired);
+        }
+        if !response.status().is_success() {
+            return Err(SessionValidationError::Network(format!(
+                "Appwrite returned HTTP {}",
+                response.status()
+            )));
+        }
+        let account: AccountResponse = response
+            .json()
+            .await
+            .map_err(|e| SessionValidationError::Network(e.to_string()))?;
+
+        let mut updated = self.clone();
+        if !account.id.trim().is_empty() {
+            updated.user_id = account.id;
+        }
+        if !account.name.trim().is_empty() {
+            updated.user_name = account.name;
+        }
+        Ok(updated)
     }
 
     pub async fn create_jwt(&self, config: &Config) -> Result<String, String> {
@@ -741,5 +966,36 @@ mod tests {
             assert_eq!(jwt1, "eyJhbGciOiJIUzI1NiJ9.test.sig");
             assert_eq!(jwt2, jwt1);
         });
+    }
+
+    #[test]
+    fn fallback_session_file_round_trips_and_rejects_other_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let cfg = config("https://example.com/v1").unwrap();
+        let other = Config::from_values(|key| match key {
+            "APPWRITE_ENDPOINT" => Some("https://example.com/v1".into()),
+            "APPWRITE_PROJECT_ID" => Some("other-project".into()),
+            _ => None,
+        })
+        .unwrap();
+
+        let stored = StoredSession {
+            endpoint: cfg.endpoint.as_str().to_owned(),
+            project: cfg.project.clone(),
+            id: "sess-1".into(),
+            user_id: "usr-1".into(),
+            user_name: "Naira".into(),
+            cookie: "a_session_test-project=secret-val".into(),
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+        write_fallback_session(&path, &json).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+
+        let restored = parse_stored_session(&cfg, &raw).unwrap();
+        assert_eq!(restored.user_id, "usr-1");
+        assert_eq!(restored.display_name(), "Naira");
+        assert!(restored.cookie.unwrap().is_sensitive());
+        assert!(parse_stored_session(&other, &raw).is_none());
     }
 }

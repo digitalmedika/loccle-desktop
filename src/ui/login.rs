@@ -17,10 +17,20 @@ pub struct Startup {
 }
 
 impl Startup {
-    pub fn new() -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = auth::Config::load();
+        let restored = config.as_ref().ok().and_then(auth::load_stored_session);
+        let desktop = restored.map(|session| {
+            let name = session.display_name().to_owned();
+            if !name.is_empty() {
+                window.set_window_title(&format!("Loccle — {name}"));
+            }
+            let auth_config = config.clone();
+            cx.new(|cx| Desktop::new(window, cx, Provider::load(), auth_config, Some(session)))
+        });
         Self {
-            desktop: None,
-            config: auth::Config::load(),
+            desktop,
+            config,
             pending: None,
             error: None,
         }
@@ -60,6 +70,9 @@ impl Startup {
                 view.pending = None;
                 match result {
                     Ok(session) => {
+                        if let Ok(cfg) = &view.config {
+                            auth::save_session(cfg, &session);
+                        }
                         let name = session.display_name().to_owned();
                         if !name.is_empty() {
                             window.set_window_title(&format!("Loccle — {name}"));

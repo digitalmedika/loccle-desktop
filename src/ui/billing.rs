@@ -114,6 +114,9 @@ impl Desktop {
                 view.login_pending = None;
                 match result {
                     Ok(session) => {
+                        if let Ok(cfg) = &view.auth_config {
+                            auth::save_session(cfg, &session);
+                        }
                         let name = session.display_name().to_owned();
                         window.set_window_title(&format!("Loccle — {name}"));
                         view.session = Some(session);
@@ -131,10 +134,71 @@ impl Desktop {
         .detach();
     }
 
+    pub(super) fn validate_restored_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(session), Ok(auth_config)) = (self.session.clone(), self.auth_config.clone())
+        else {
+            return;
+        };
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| auth::SessionValidationError::Network(e.to_string()))?;
+                    rt.block_on(session.validate(&auth_config))
+                })
+                .await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.session.is_none() {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        if let Ok(cfg) = &view.auth_config {
+                            auth::save_session(cfg, &updated);
+                        }
+                        let name = updated.display_name().to_owned();
+                        if !name.is_empty() {
+                            window.set_window_title(&format!("Loccle — {name}"));
+                        }
+                        view.session = Some(updated);
+                        view.refresh_billing_status(cx);
+                    }
+                    Err(auth::SessionValidationError::Expired) => {
+                        if let Ok(cfg) = &view.auth_config {
+                            auth::clear_stored_session(cfg);
+                        }
+                        view.session = None;
+                        if view.provider.is_managed() {
+                            view.switch_to_local_provider();
+                        }
+                        view.billing.clear_on_logout();
+                        view.billing.error = Some(
+                            "Sesi Appwrite sebelumnya sudah berakhir. Silakan login kembali."
+                                .into(),
+                        );
+                        window.set_window_title("Loccle");
+                        cx.notify();
+                    }
+                    Err(auth::SessionValidationError::Network(_)) => {
+                        // Keep stored session when offline; retry balance fetch quietly.
+                        view.refresh_billing_status(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn logout_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.login_pending = None;
         let session = self.session.take();
         let auth_config = self.auth_config.clone().ok();
+        if let Some(cfg) = &auth_config {
+            auth::clear_stored_session(cfg);
+        }
         if self.provider.is_managed() {
             self.switch_to_local_provider();
         }

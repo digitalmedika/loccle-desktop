@@ -37,8 +37,11 @@ file is required. To use your own Appwrite project:
 Process environment variables take precedence over `.env`. Each missing or
 blank setting uses its built-in default.
 
-No Appwrite API key is needed. The session is held in memory only; login is
-optional on every launch. Signing in does not sync or upload your local workspace.
+No Appwrite API key is needed. Once signed in, the session is saved in your OS
+keyring (falling back to a private `session.json` file with `0600` permissions
+when no keyring daemon is available) and restored automatically on the next
+launch until you click **Logout** in **Settings → Loccle Cloud**. Signing in
+does not sync or upload your local workspace.
 
 If the browser returns to `127.0.0.1` but sign-in fails, check the message in
 Loccle or on that page. For an OAuth provider rejection, verify the provider's
