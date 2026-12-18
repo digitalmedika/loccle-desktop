@@ -2548,9 +2548,6 @@ impl Desktop {
             .when(self.skill_menu_open && !busy, |composer| {
                 composer.child(self.skill_picker_panel(chat.skill, cx))
             })
-            .when(self.model_menu_open && !busy, |composer| {
-                composer.child(self.model_picker_panel(cx))
-            })
             .when(
                 self.coding_mode_menu_open
                     && chat.skill == Skill::Coding
@@ -3470,6 +3467,9 @@ impl Render for Desktop {
             })
             .when_some(pending_delete, |el, idx| {
                 el.child(self.delete_chat_dialog(idx, cx))
+            })
+            .when(self.model_menu_open && self.run.is_none(), |el| {
+                el.child(self.model_picker_panel(cx))
             });
         self.bind_root_actions(root, cx)
     }

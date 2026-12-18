@@ -494,7 +494,9 @@ impl Desktop {
 
         let mut list = column()
             .id("model-picker-list")
-            .max_h(px(280.))
+            .px_4()
+            .pb_4()
+            .max_h(px(380.))
             .overflow_y_scroll()
             .gap_2();
 
@@ -704,40 +706,107 @@ impl Desktop {
             );
         }
 
-        column()
-            .gap_2()
-            .p_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(white())
-            .shadow_md()
+        div()
+            .id("model-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(rgba(0x16182266))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    view.model_menu_open = false;
+                    view.input.update(cx, |state, cx| state.focus(window, cx));
+                    cx.notify();
+                }),
+            )
             .child(
-                row()
-                    .justify_between()
+                column()
+                    .w(px(560.))
+                    .max_w_full()
+                    .overflow_hidden()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(rgb(0xd4d4e0))
+                    .bg(white())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(MUTED))
-                            .child("Pilih model"),
+                        row()
+                            .px_4()
+                            .py_3()
+                            .bg(rgb(0xf6f6fa))
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .justify_between()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(icon("cpu", ACCENT, 16.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(INK))
+                                            .child("Pilih Model"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("close-model-menu")
+                                    .cursor_pointer()
+                                    .p_1()
+                                    .rounded_md()
+                                    .hover(|h| h.bg(rgb(0xeaeaf2)))
+                                    .child(icon("x", MUTED, 14.))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.model_menu_open = false;
+                                        view.input.update(cx, |state, cx| state.focus(window, cx));
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()
-                            .id("close-model-menu")
-                            .cursor_pointer()
-                            .p_1()
-                            .rounded_md()
-                            .hover(|h| h.bg(rgb(0xf0f0f5)))
-                            .child(icon("x", MUTED, 14.))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.model_menu_open = false;
-                                cx.notify();
-                            })),
+                            .px_4()
+                            .pt_3()
+                            .pb_2()
+                            .child(Input::new(&self.model_search).aria_label("Search models")),
+                    )
+                    .child(list)
+                    .child(
+                        row()
+                            .px_4()
+                            .py_2()
+                            .bg(rgb(0xf6f6fa))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Tekan Esc atau klik di luar untuk menutup"),
+                            )
+                            .child(
+                                div()
+                                    .id("model-modal-open-settings")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(ACCENT))
+                                    .hover(|h| h.underline())
+                                    .child("Pengaturan & Top Up")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.model_menu_open = false;
+                                        view.open_settings(window, cx);
+                                    })),
+                            ),
                     ),
             )
-            .child(Input::new(&self.model_search).aria_label("Search models"))
-            .child(list)
     }
 
     fn create_qris_topup(&mut self, window: &mut Window, cx: &mut Context<Self>) {

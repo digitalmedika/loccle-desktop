@@ -609,6 +609,9 @@ fn format_failure(raw: &str) -> String {
                 .unwrap_or("limit")
         );
     }
+    if crate::billing::is_budget_exceeded_error(raw) {
+        return "Saldo Loccle Cloud Anda telah habis. Buka Settings → Loccle Cloud untuk Top Up QRIS, atau beralih ke Settings → BYOK.".into();
+    }
     match loccle::classify_provider_error(raw) {
         loccle::ProviderErrorClass::Auth => "Provider authentication failed.",
         loccle::ProviderErrorClass::ContextWindowExceeded => {
