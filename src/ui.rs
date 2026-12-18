@@ -2425,20 +2425,42 @@ impl Desktop {
                 .child(label)
         };
         if chat.skill.accepts_image_attachment() {
-            let label = if importing {
-                "Importing…".into()
-            } else if chat.attachment.is_some() {
-                "Replace image".into()
-            } else {
-                "Attach image".into()
-            };
+            let has_attachment = chat.attachment.is_some();
             return Some(
-                pill("attach-image", label, disabled)
-                    .when(!disabled, |el| {
-                        el.on_click(cx.listener(|view, _, window, cx| {
-                            view.attach_image(images::ImageSource::Picker, window, cx)
-                        }))
+                row()
+                    .id("attach-image")
+                    .px_2()
+                    .py_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if has_attachment {
+                        rgb(ACCENT)
+                    } else {
+                        rgb(LINE)
                     })
+                    .bg(if has_attachment {
+                        rgb(PALE)
+                    } else {
+                        rgb(0xfafafd)
+                    })
+                    .when(!disabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|h| h.bg(rgb(0xf2f2f7)).border_color(rgb(ACCENT)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.attach_image(images::ImageSource::Picker, window, cx)
+                            }))
+                    })
+                    .child(icon(
+                        "paperclip",
+                        if importing {
+                            MUTED
+                        } else if has_attachment {
+                            ACCENT
+                        } else {
+                            MUTED
+                        },
+                        14.,
+                    ))
                     .into_any_element(),
             );
         }
@@ -3162,13 +3184,6 @@ impl Render for Desktop {
             return self.bind_root_actions(root, cx);
         }
         let chat = &self.chats[self.active];
-        let model_label = if chat.skill.uses_image_provider() {
-            self.image_provider
-                .as_ref()
-                .map_or("Image provider unconfigured", ImageProvider::model)
-        } else {
-            self.provider.label()
-        };
         let hint = match chat.skill {
             Skill::GenerateImage => "Describe the image you want to generate.",
             Skill::AiImageEdit => "Attach an image and describe what to change.",
@@ -3388,36 +3403,6 @@ impl Render for Desktop {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(title),
                                     ),
-                            )
-                            .child(
-                                row()
-                                    .id("header-model")
-                                    .flex_none()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(rgb(ACCENT))
-                                    .bg(rgb(PALE))
-                                    .rounded_full()
-                                    .px_3()
-                                    .py_1()
-                                    .max_w(if self.narrow_window {
-                                        px(170.)
-                                    } else {
-                                        px(280.)
-                                    })
-                                    .when(self.run.is_none(), |el| {
-                                        el.cursor_pointer().hover(|h| h.bg(rgb(0xe0dcfb))).on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                if this.chats[this.active].skill.uses_image_provider() {
-                                                    this.open_settings(window, cx);
-                                                } else {
-                                                    this.toggle_model_menu(window, cx);
-                                                }
-                                            }),
-                                        )
-                                    })
-                                    .child(icon("cpu", ACCENT, 13.))
-                                    .child(div().truncate().child(model_label.to_owned())),
                             ),
                     )
                     .when_some(
