@@ -10,6 +10,9 @@ pub enum Provider {
     Demo,
     Configured(Arc<Settings>),
     Managed(Arc<ManagedSettings>),
+    /// A Loccle Cloud model selected as default before runtime credentials are
+    /// loaded (either while connecting or before the user tops up balance).
+    ManagedPending(String),
     Invalid(&'static str),
 }
 
@@ -145,8 +148,28 @@ impl Provider {
         })))
     }
 
+    pub fn managed_pending(model: &str) -> Option<Self> {
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        Some(Self::ManagedPending(model.to_owned()))
+    }
+
+    pub fn is_demo(&self) -> bool {
+        matches!(self, Self::Demo)
+    }
+
     pub fn is_managed(&self) -> bool {
         matches!(self, Self::Managed(_))
+    }
+
+    pub fn is_managed_pending(&self) -> bool {
+        matches!(self, Self::ManagedPending(_))
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(self, Self::Managed(_) | Self::ManagedPending(_))
     }
 
     pub fn is_configured(&self) -> bool {
@@ -189,7 +212,7 @@ impl Provider {
         match self {
             Self::Demo | Self::Invalid(_) => "Local demo",
             Self::Configured(s) => s.profile.base_url.as_str(),
-            Self::Managed(_) => "Loccle Cloud",
+            Self::Managed(_) | Self::ManagedPending(_) => "Loccle Cloud",
         }
     }
 
@@ -198,6 +221,7 @@ impl Provider {
             Self::Demo => "Demo model",
             Self::Configured(s) => &s.profile.model,
             Self::Managed(m) => &m.model,
+            Self::ManagedPending(model) => model,
             Self::Invalid(_) => "Configuration error",
         }
     }
@@ -210,6 +234,9 @@ impl Provider {
             }
             Self::Configured(_) => "Start a conversation with your configured model.",
             Self::Managed(_) => "Connected to Loccle Cloud · Usage is deducted from your balance.",
+            Self::ManagedPending(_) => {
+                "Loccle Cloud model selected · Top up QRIS in Settings to start chatting."
+            }
             Self::Invalid(message) => message,
         }
     }
@@ -235,6 +262,9 @@ impl Provider {
                 api_key: Some(m.key.clone()),
                 ..Default::default()
             }),
+            Self::ManagedPending(_) => Err(
+                "Saldo Loccle Cloud Anda masih kosong. Buka Settings → Loccle Cloud untuk Top Up QRIS, atau atur BYOK.",
+            ),
             Self::Invalid(message) => Err(message),
         }
     }
@@ -343,6 +373,20 @@ mod tests {
         let after_byok = managed.with_profile(custom, None);
         assert!(!after_byok.is_managed());
         assert!(after_byok.config().unwrap().api_key.is_none());
+    }
+
+    #[test]
+    fn managed_pending_represents_cloud_model_until_funded() {
+        assert!(Provider::managed_pending("   ").is_none());
+        let pending = Provider::managed_pending("deepseek-v4.1-flash:netra").unwrap();
+        assert!(pending.is_cloud());
+        assert!(pending.is_managed_pending());
+        assert!(!pending.is_managed());
+        assert!(!pending.is_demo());
+        assert!(!pending.is_configured());
+        assert_eq!(pending.destination(), "Loccle Cloud");
+        assert_eq!(pending.label(), "deepseek-v4.1-flash:netra");
+        assert!(pending.config().is_err());
     }
 
     #[test]

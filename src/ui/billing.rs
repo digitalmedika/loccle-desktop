@@ -28,11 +28,13 @@ pub(super) struct ActiveQrisOrder {
 }
 
 pub(super) struct BillingState {
+    pub validating_session: bool,
     pub loading_status: bool,
     pub activating_cloud: bool,
     pub creating_order: bool,
     pub checking_order: bool,
     pub regenerating_qr: bool,
+    pub prefer_local: bool,
     pub status: Option<BillingStatus>,
     pub cloud_models: Vec<CloudModel>,
     pub amount_input: Entity<InputState>,
@@ -50,11 +52,13 @@ impl BillingState {
                 .default_value("50000")
         });
         Self {
+            validating_session: false,
             loading_status: false,
             activating_cloud: false,
             creating_order: false,
             checking_order: false,
             regenerating_qr: false,
+            prefer_local: false,
             status: None,
             cloud_models: Vec::new(),
             amount_input,
@@ -78,16 +82,22 @@ impl BillingState {
 
     pub fn clear_on_logout(&mut self) {
         self.stop_polling();
+        self.validating_session = false;
         self.loading_status = false;
         self.activating_cloud = false;
         self.creating_order = false;
         self.checking_order = false;
         self.regenerating_qr = false;
+        self.prefer_local = false;
         self.status = None;
         self.cloud_models.clear();
         self.active_order = None;
         self.notice = None;
         self.error = None;
+    }
+
+    pub fn is_connecting_cloud(&self) -> bool {
+        self.validating_session || self.loading_status || self.activating_cloud
     }
 }
 
@@ -121,6 +131,7 @@ impl Desktop {
                         let name = session.display_name().to_owned();
                         window.set_window_title(&format!("Loccle — {name}"));
                         view.session = Some(session);
+                        view.billing.prefer_local = false;
                         view.billing.error = None;
                         view.billing.notice = Some(format!("Masuk sebagai {name}."));
                         view.refresh_billing_status(cx);
@@ -140,6 +151,8 @@ impl Desktop {
         else {
             return;
         };
+        self.billing.validating_session = true;
+        cx.notify();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_executor()
@@ -152,7 +165,9 @@ impl Desktop {
                 })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| {
+                view.billing.validating_session = false;
                 if view.session.is_none() {
+                    cx.notify();
                     return;
                 }
                 match result {
@@ -172,7 +187,7 @@ impl Desktop {
                             auth::clear_stored_session(cfg);
                         }
                         view.session = None;
-                        if view.provider.is_managed() {
+                        if view.provider.is_cloud() {
                             view.switch_to_local_provider();
                         }
                         view.billing.clear_on_logout();
@@ -200,7 +215,7 @@ impl Desktop {
         if let Some(cfg) = &auth_config {
             auth::clear_stored_session(cfg);
         }
-        if self.provider.is_managed() {
+        if self.provider.is_cloud() {
             self.switch_to_local_provider();
         }
         self.billing.clear_on_logout();
@@ -258,13 +273,19 @@ impl Desktop {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 view.billing.loading_status = false;
+                if view.session.is_none() {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(status) => {
+                        let wallet_active = status.wallet.is_active();
                         if !status.models.is_empty() {
                             view.billing.cloud_models = status.models.clone();
                         }
                         view.billing.status = Some(status);
                         view.billing.error = None;
+                        view.apply_default_cloud_model(wallet_active, cx);
                     }
                     Err(err) => {
                         view.billing.error = Some(err.message);
@@ -276,14 +297,52 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn activate_loccle_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.activate_loccle_cloud_with_model(None, window, cx);
+    /// When Loccle Cloud has models available and the user has not configured a
+    /// BYOK provider or explicitly switched back to local mode, default to a
+    /// Loccle Cloud model instead of the local Demo model.
+    pub(super) fn apply_default_cloud_model(&mut self, wallet_active: bool, cx: &mut Context<Self>) {
+        match decide_default_cloud_action(
+            self.session.is_some(),
+            self.billing.prefer_local,
+            &self.provider,
+            &self.billing.cloud_models,
+            wallet_active,
+        ) {
+            DefaultCloudAction::None => {}
+            DefaultCloudAction::SelectPending(model) => {
+                if let Some(pending) = Provider::managed_pending(&model) {
+                    self.provider = pending;
+                }
+            }
+            DefaultCloudAction::SelectPendingAndActivate(model) => {
+                if let Some(pending) = Provider::managed_pending(&model) {
+                    self.provider = pending;
+                }
+                self.activate_loccle_cloud_internal(None, true, cx);
+            }
+            DefaultCloudAction::Activate => {
+                self.activate_loccle_cloud_internal(None, true, cx);
+            }
+        }
+    }
+
+    pub(super) fn activate_loccle_cloud(&mut self, cx: &mut Context<Self>) {
+        self.activate_loccle_cloud_with_model(None, cx);
     }
 
     pub(super) fn activate_loccle_cloud_with_model(
         &mut self,
         desired_model: Option<String>,
-        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.billing.prefer_local = false;
+        self.activate_loccle_cloud_internal(desired_model, false, cx);
+    }
+
+    fn activate_loccle_cloud_internal(
+        &mut self,
+        desired_model: Option<String>,
+        auto: bool,
         cx: &mut Context<Self>,
     ) {
         let (Some(session), Ok(auth_config), Ok(billing_config)) = (
@@ -297,17 +356,13 @@ impl Desktop {
             return;
         }
         self.billing.activating_cloud = true;
-        self.billing.error = None;
-        self.billing.notice = None;
+        if !auto {
+            self.billing.error = None;
+            self.billing.notice = None;
+        }
         cx.notify();
 
-        let previous_model = desired_model.or_else(|| {
-            self.provider
-                .is_managed()
-                .then(|| self.provider.label().to_owned())
-        });
-
-        cx.spawn_in(window, async move |view, cx| {
+        cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -333,15 +388,33 @@ impl Desktop {
                 })
                 .await;
 
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update(cx, |view, cx| {
                 view.billing.activating_cloud = false;
+                if view.session.is_none() {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((creds, models)) => {
                         if let Some(status) = view.billing.status.as_mut() {
                             status.wallet = creds.wallet.clone();
                         }
-                        view.billing.cloud_models = models.clone();
-                        let chosen = previous_model
+                        if !models.is_empty() {
+                            view.billing.cloud_models = models.clone();
+                        }
+                        if auto
+                            && (view.billing.prefer_local
+                                || !(view.provider.is_demo() || view.provider.is_managed_pending()))
+                        {
+                            cx.notify();
+                            return;
+                        }
+                        let preferred_model = desired_model.or_else(|| {
+                            view.provider
+                                .is_cloud()
+                                .then(|| view.provider.label().to_owned())
+                        });
+                        let chosen = preferred_model
                             .filter(|m| models.is_empty() || models.iter().any(|cm| cm.id == *m))
                             .or_else(|| models.first().map(|cm| cm.id.clone()));
 
@@ -350,24 +423,34 @@ impl Desktop {
                                 match Provider::managed(&creds.base_url, &model, creds.api_key) {
                                     Ok(provider) => {
                                         view.provider = provider;
-                                        view.billing.notice =
-                                            Some(format!("Loccle Cloud aktif dengan model `{model}`."));
+                                        view.error = None;
+                                        if !auto {
+                                            view.billing.notice = Some(format!(
+                                                "Loccle Cloud aktif dengan model `{model}`."
+                                            ));
+                                        }
                                     }
                                     Err(err) => {
-                                        view.billing.error = Some(err.to_owned());
+                                        if !auto {
+                                            view.billing.error = Some(err.to_owned());
+                                        }
                                     }
                                 }
                             }
                             None => {
-                                view.billing.error = Some(
-                                    "Saldo Anda aktif, tetapi belum ada model yang tersedia di Loccle Cloud saat ini."
-                                        .into(),
-                                );
+                                if !auto {
+                                    view.billing.error = Some(
+                                        "Saldo Anda aktif, tetapi belum ada model yang tersedia di Loccle Cloud saat ini."
+                                            .into(),
+                                    );
+                                }
                             }
                         }
                     }
                     Err(err) => {
-                        view.billing.error = Some(err.message);
+                        if !auto {
+                            view.billing.error = Some(err.message);
+                        }
                     }
                 }
                 cx.notify();
@@ -383,6 +466,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.model_menu_open = false;
+        self.billing.prefer_local = false;
         if let Some(updated) = self.provider.with_managed_model(&model_id) {
             self.provider = updated;
             self.error = None;
@@ -395,8 +479,12 @@ impl Desktop {
             .status
             .as_ref()
             .is_some_and(|s| s.wallet.is_active());
+        if let Some(pending) = Provider::managed_pending(&model_id) {
+            self.provider = pending;
+        }
+        self.error = None;
         if has_balance {
-            self.activate_loccle_cloud_with_model(Some(model_id), window, cx);
+            self.activate_loccle_cloud_with_model(Some(model_id), cx);
             self.input.update(cx, |state, cx| state.focus(window, cx));
         } else {
             self.open_settings(window, cx);
@@ -432,6 +520,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.model_menu_open = false;
+        self.billing.prefer_local = true;
         if is_environment {
             self.provider = self.environment.clone();
         } else {
@@ -459,7 +548,7 @@ impl Desktop {
             .trim()
             .to_ascii_lowercase();
         let active_model = self.provider.label();
-        let is_managed = self.provider.is_managed();
+        let is_cloud = self.provider.is_cloud();
         let logged_in = self.session.is_some();
 
         let cloud_matches: Vec<&CloudModel> = if logged_in {
@@ -543,7 +632,7 @@ impl Desktop {
                 list = list.child(div().px_2().py_1().text_xs().text_color(rgb(MUTED)).child(empty_msg));
             } else {
                 for model in &cloud_matches {
-                    let selected = is_managed && active_model == model.id;
+                    let selected = is_cloud && active_model == model.id;
                     let model_id = model.id.clone();
                     let pricing = model.pricing_summary();
                     list = list.child(
@@ -611,7 +700,7 @@ impl Desktop {
                     .child("BYOK"),
             );
             for (idx, (profile, source_label)) in byok_matches.into_iter().enumerate() {
-                let selected = !is_managed
+                let selected = !is_cloud
                     && self
                         .provider
                         .profile()
@@ -981,6 +1070,7 @@ impl Desktop {
             {
                 status.wallet = wallet;
             }
+            self.billing.prefer_local = false;
             self.billing.notice =
                 Some("Pembayaran QRIS lunas! Saldo Loccle Cloud Anda sudah diperbarui.".into());
             self.refresh_billing_status(cx);
@@ -1318,8 +1408,8 @@ impl Desktop {
                                         } else {
                                             "Gunakan Loccle Cloud"
                                         })
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.activate_loccle_cloud(window, cx)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.activate_loccle_cloud(cx)
                                         })),
                                 )
                             })
@@ -1328,14 +1418,17 @@ impl Desktop {
                                     Button::new("reload-cloud-models")
                                         .disabled(self.billing.activating_cloud)
                                         .label("Muat Ulang Model")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.activate_loccle_cloud(window, cx)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.activate_loccle_cloud(cx)
                                         })),
                                 )
-                                .child(
+                            })
+                            .when(self.provider.is_cloud(), |el| {
+                                el.child(
                                     Button::new("switch-local-btn")
                                         .label("Kembali ke BYOK / Lokal")
                                         .on_click(cx.listener(|view, _, _, cx| {
+                                            view.billing.prefer_local = true;
                                             view.switch_to_local_provider();
                                             view.billing.notice =
                                                 Some("Beralih ke provider lokal / BYOK.".into());
@@ -1351,7 +1444,7 @@ impl Desktop {
 
         // Card 2: Loccle Cloud Models (when available)
         if self.session.is_some()
-            && (!self.billing.cloud_models.is_empty() || self.provider.is_managed())
+            && (!self.billing.cloud_models.is_empty() || self.provider.is_cloud())
         {
             let active_model = self.provider.label().to_owned();
             content = content.child(
@@ -1376,7 +1469,7 @@ impl Desktop {
                     ))
                     .child(row().flex_wrap().gap_2().children(
                         self.billing.cloud_models.iter().map(|model| {
-                            let selected = self.provider.is_managed() && active_model == model.id;
+                            let selected = self.provider.is_cloud() && active_model == model.id;
                             let id = model.id.clone();
                             let pricing = model.pricing_summary();
                             column()
@@ -1409,18 +1502,35 @@ impl Desktop {
                                         .text_color(rgb(MUTED))
                                         .child(pricing),
                                 )
-                                .on_click(cx.listener(move |view, _, window, cx| {
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.billing.prefer_local = false;
                                     if let Some(updated) = view.provider.with_managed_model(&id) {
                                         view.provider = updated;
+                                        view.error = None;
                                         view.billing.notice =
                                             Some(format!("Model aktif diganti ke `{id}`."));
                                         cx.notify();
                                     } else {
-                                        view.activate_loccle_cloud_with_model(
-                                            Some(id.clone()),
-                                            window,
-                                            cx,
-                                        );
+                                        let has_balance = view
+                                            .billing
+                                            .status
+                                            .as_ref()
+                                            .is_some_and(|s| s.wallet.is_active());
+                                        if let Some(pending) = Provider::managed_pending(&id) {
+                                            view.provider = pending;
+                                        }
+                                        view.error = None;
+                                        if has_balance {
+                                            view.activate_loccle_cloud_with_model(
+                                                Some(id.clone()),
+                                                cx,
+                                            );
+                                        } else {
+                                            view.billing.notice = Some(format!(
+                                                "Model `{id}` dipilih. Top up saldo QRIS terlebih dahulu untuk mulai menggunakan Loccle Cloud."
+                                            ));
+                                            cx.notify();
+                                        }
                                     }
                                 }))
                         }),
@@ -1459,8 +1569,8 @@ impl Desktop {
                                 Button::new("use-cloud-after-pay")
                                     .primary()
                                     .label("Gunakan Loccle Cloud Sekarang")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.activate_loccle_cloud(window, cx)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.activate_loccle_cloud(cx)
                                     })),
                             )
                             .child(
@@ -1743,5 +1853,123 @@ impl Desktop {
         }
 
         content
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DefaultCloudAction {
+    None,
+    SelectPending(String),
+    SelectPendingAndActivate(String),
+    Activate,
+}
+
+fn decide_default_cloud_action(
+    logged_in: bool,
+    prefer_local: bool,
+    provider: &Provider,
+    cloud_models: &[CloudModel],
+    wallet_active: bool,
+) -> DefaultCloudAction {
+    if !logged_in || prefer_local {
+        return DefaultCloudAction::None;
+    }
+    match provider {
+        Provider::Demo => {
+            if let Some(first) = cloud_models.iter().find(|m| !m.id.trim().is_empty()) {
+                if wallet_active {
+                    DefaultCloudAction::SelectPendingAndActivate(first.id.clone())
+                } else {
+                    DefaultCloudAction::SelectPending(first.id.clone())
+                }
+            } else if wallet_active {
+                DefaultCloudAction::Activate
+            } else {
+                DefaultCloudAction::None
+            }
+        }
+        Provider::ManagedPending(_) if wallet_active => DefaultCloudAction::Activate,
+        _ => DefaultCloudAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CloudModel, DefaultCloudAction, Profile, Provider, decide_default_cloud_action};
+
+    fn sample_models() -> Vec<CloudModel> {
+        vec![
+            CloudModel::from_id("deepseek-v4.1-flash:netra".into()),
+            CloudModel::from_id("claude-sonnet".into()),
+        ]
+    }
+
+    #[test]
+    fn defaults_to_cloud_model_instead_of_demo_when_cloud_has_models() {
+        let models = sample_models();
+        assert_eq!(
+            decide_default_cloud_action(true, false, &Provider::Demo, &models, true),
+            DefaultCloudAction::SelectPendingAndActivate("deepseek-v4.1-flash:netra".into())
+        );
+        assert_eq!(
+            decide_default_cloud_action(true, false, &Provider::Demo, &models, false),
+            DefaultCloudAction::SelectPending("deepseek-v4.1-flash:netra".into())
+        );
+    }
+
+    #[test]
+    fn probes_cloud_models_when_wallet_active_even_if_status_list_empty() {
+        assert_eq!(
+            decide_default_cloud_action(true, false, &Provider::Demo, &[], true),
+            DefaultCloudAction::Activate
+        );
+        assert_eq!(
+            decide_default_cloud_action(true, false, &Provider::Demo, &[], false),
+            DefaultCloudAction::None
+        );
+    }
+
+    #[test]
+    fn upgrades_pending_cloud_model_once_wallet_becomes_active() {
+        let pending = Provider::managed_pending("deepseek-v4.1-flash:netra").unwrap();
+        assert_eq!(
+            decide_default_cloud_action(true, false, &pending, &sample_models(), true),
+            DefaultCloudAction::Activate
+        );
+        assert_eq!(
+            decide_default_cloud_action(true, false, &pending, &sample_models(), false),
+            DefaultCloudAction::None
+        );
+    }
+
+    #[test]
+    fn respects_guest_mode_byok_and_explicit_local_choice() {
+        let models = sample_models();
+        assert_eq!(
+            decide_default_cloud_action(false, false, &Provider::Demo, &models, true),
+            DefaultCloudAction::None
+        );
+        assert_eq!(
+            decide_default_cloud_action(true, true, &Provider::Demo, &models, true),
+            DefaultCloudAction::None
+        );
+        let byok = Provider::Demo.with_profile(
+            Profile::new("openai-compatible", "local-qwen", "http://127.0.0.1:8000/v1").unwrap(),
+            None,
+        );
+        assert_eq!(
+            decide_default_cloud_action(true, false, &byok, &models, true),
+            DefaultCloudAction::None
+        );
+        let managed = Provider::managed(
+            "https://api.loccle.com/v1",
+            "claude-sonnet",
+            "sk-virt-123".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            decide_default_cloud_action(true, false, &managed, &models, true),
+            DefaultCloudAction::None
+        );
     }
 }

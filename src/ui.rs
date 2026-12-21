@@ -878,6 +878,7 @@ impl Desktop {
     }
 
     fn use_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.billing.prefer_local = true;
         self.provider = self.environment.clone();
         self.profile = None;
         self.close_settings(window, cx);
@@ -1170,6 +1171,26 @@ impl Desktop {
             return;
         }
         let remote_image = skill.uses_image_provider();
+        if !remote_image && self.provider.is_managed_pending() {
+            if self.billing.activating_cloud {
+                self.error =
+                    Some("Sedang menghubungkan ke Loccle Cloud… coba kirim lagi sebentar.".into());
+                cx.notify();
+                return;
+            }
+            if self
+                .billing
+                .status
+                .as_ref()
+                .is_some_and(|s| s.wallet.is_active())
+            {
+                self.activate_loccle_cloud(cx);
+                self.error =
+                    Some("Menghubungkan ke Loccle Cloud… coba kirim lagi sebentar.".into());
+                cx.notify();
+                return;
+            }
+        }
         let attachment = if skill.accepts_image_attachment() {
             if self.importing == Some(id) {
                 return;
@@ -1803,7 +1824,7 @@ impl Desktop {
         }
 
         let current_provider_id = form.id.read(cx).value().trim().to_owned();
-        let source_badge = if self.provider.is_managed() {
+        let source_badge = if self.provider.is_cloud() {
             "Loccle Cloud"
         } else if self.profile.is_some() {
             "Saved profile"
@@ -2876,7 +2897,14 @@ impl Desktop {
                                         },
                                     )
                                     .child({
-                                        let active_label = self.provider.label().to_owned();
+                                        let active_label = if self.provider.is_demo()
+                                            && self.session.is_some()
+                                            && self.billing.is_connecting_cloud()
+                                        {
+                                            "Loading models…".to_owned()
+                                        } else {
+                                            self.provider.label().to_owned()
+                                        };
                                         row()
                                             .id("model-selector")
                                             .gap_1()
@@ -2911,7 +2939,7 @@ impl Desktop {
                                             .child(icon(
                                                 "cpu",
                                                 if self.model_menu_open
-                                                    || self.provider.is_managed()
+                                                    || self.provider.is_cloud()
                                                 {
                                                     ACCENT
                                                 } else {
@@ -3193,6 +3221,13 @@ impl Render for Desktop {
                 "Ask to inspect files, propose a reviewed patch, or run tests."
             }
             Skill::Coding => "Discuss code and examples, or open a Project folder to edit files.",
+            _ if self.billing.activating_cloud
+                || (self.provider.is_demo()
+                    && self.session.is_some()
+                    && self.billing.is_connecting_cloud()) =>
+            {
+                "Connecting to Loccle Cloud…"
+            }
             _ => self.provider.hint(),
         };
         let title = chat
