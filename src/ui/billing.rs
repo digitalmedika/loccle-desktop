@@ -817,7 +817,6 @@ impl Desktop {
                     .w(px(560.))
                     .max_w_full()
                     .overflow_hidden()
-                    .rounded_2xl()
                     .border_1()
                     .border_color(rgb(0xd4d4e0))
                     .bg(white())
