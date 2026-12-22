@@ -1,4 +1,5 @@
 mod billing;
+mod browser;
 mod coding;
 mod images;
 mod login;
@@ -160,6 +161,8 @@ struct Turn {
     decks: Vec<crate::presentation::DeckOutput>,
     #[serde(default)]
     coding_events: Vec<crate::coding::CodingActivity>,
+    #[serde(default)]
+    browser_events: Vec<crate::browser::BrowserActivity>,
     #[serde(skip)]
     streaming: String,
 }
@@ -265,6 +268,32 @@ impl Turn {
                     if !commands.is_empty() {
                         lines.push(format!("Command rejected by user: {}", commands.join("; ")));
                     }
+                }
+            }
+        }
+        for event in &self.browser_events {
+            match event {
+                crate::browser::BrowserActivity::Step(step) => {
+                    let status = match step.status {
+                        crate::browser::BrowserStepStatus::Completed => "ok",
+                        crate::browser::BrowserStepStatus::Failed => "failed",
+                    };
+                    let mut entry = format!("Browser {} {} ({status})", step.action, step.detail);
+                    if let Some(url) = &step.url {
+                        entry.push_str(&format!(" -> {url}"));
+                    }
+                    if let Some(err) = &step.error
+                        && !err.trim().is_empty()
+                    {
+                        entry.push_str(": ");
+                        entry.push_str(&truncate_for_history(err, 240));
+                    }
+                    lines.push(entry);
+                }
+                crate::browser::BrowserActivity::Rejected { action, detail } => {
+                    lines.push(format!(
+                        "Browser action rejected by user: {action} ({detail})"
+                    ));
                 }
             }
         }
@@ -388,6 +417,12 @@ struct Chat {
     coding_mode: crate::coding::CodingMode,
     #[serde(default)]
     coding_checkpoints: bool,
+    #[serde(default)]
+    browser_headless: bool,
+    #[serde(default)]
+    browser_auto_approve: bool,
+    #[serde(default)]
+    browser_screenshots: bool,
     #[serde(skip)]
     artifact_notice: Option<String>,
     #[serde(skip)]
@@ -574,6 +609,7 @@ pub struct Desktop {
     playing_motion: Option<uuid::Uuid>,
     deck_slide: HashMap<uuid::Uuid, usize>,
     expanded_activity: HashSet<usize>,
+    expanded_browser_activity: HashSet<usize>,
     expanded_diff: Option<(usize, usize)>,
     restoring_checkpoint: bool,
     skill_menu_open: bool,
@@ -727,6 +763,7 @@ impl Desktop {
             playing_motion: None,
             deck_slide: HashMap::new(),
             expanded_activity: HashSet::new(),
+            expanded_browser_activity: HashSet::new(),
             expanded_diff: None,
             restoring_checkpoint: false,
             skill_menu_open: false,
@@ -891,6 +928,7 @@ impl Desktop {
         self.preview = None;
         self.playing_motion = None;
         self.expanded_activity.clear();
+        self.expanded_browser_activity.clear();
         self.expanded_diff = None;
         self.skill_menu_open = false;
         self.coding_mode_menu_open = false;
@@ -976,6 +1014,7 @@ impl Desktop {
             self.preview = None;
             self.playing_motion = None;
             self.expanded_activity.clear();
+            self.expanded_browser_activity.clear();
             self.expanded_diff = None;
             self.skill_menu_open = false;
             self.coding_mode_menu_open = false;
@@ -1263,6 +1302,26 @@ impl Desktop {
                 ),
                 len,
             )
+        } else if skill == Skill::Browser {
+            let history = chat.model_history();
+            let len = history.len();
+            let job = crate::browser::Job {
+                headless: chat.browser_headless,
+                auto_approve: chat.browser_auto_approve,
+                screenshots: chat.browser_screenshots,
+                executable_path: crate::browser::configured_chrome_path(),
+                image_store: self.storage.as_ref().map(Storage::artifacts),
+            };
+            (
+                runtime::start_with_image(
+                    self.provider.clone(),
+                    history,
+                    prompt.clone(),
+                    RunTools::Browser(job),
+                    attached_image,
+                ),
+                len,
+            )
         } else if skill == Skill::Coding {
             let history = chat.model_history();
             let len = history.len();
@@ -1407,6 +1466,7 @@ impl Desktop {
             documents: vec![],
             decks: vec![],
             coding_events: vec![],
+            browser_events: vec![],
             streaming: String::new(),
         });
         chat.scroll.scroll_to_bottom();
@@ -1431,6 +1491,7 @@ impl Desktop {
                         | Update::Presentation(_)
                         | Update::Motion(_)
                         | Update::Coding(_)
+                        | Update::Browser(_)
                 );
                 let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
@@ -1493,6 +1554,9 @@ impl Desktop {
                             }
                             Update::Coding(activity) => {
                                 turn.coding_events.push(activity);
+                            }
+                            Update::Browser(activity) => {
+                                turn.browser_events.push(activity);
                             }
                             Update::Motion(output) => {
                                 if this.run.as_ref().is_some_and(|run| run.stop.is_some())
@@ -2562,6 +2626,7 @@ impl Desktop {
                 Skill::AiImageEdit => ("Upload & edit", "upload"),
                 Skill::Motion => ("Render", "clapperboard"),
                 Skill::PowerPoint => ("Create deck", "presentation"),
+                Skill::Browser => ("Browse", "globe"),
                 Skill::Excel | Skill::Word => ("Send preview", "send-horizontal"),
                 _ => ("Send", "send-horizontal"),
             };
@@ -2661,6 +2726,10 @@ impl Desktop {
                     .when(chat.skill == Skill::Coding && !busy, |composer| {
                         composer
                             .when_some(self.coding_controls(chat, cx), |c, panel| c.child(panel))
+                    })
+                    .when(chat.skill == Skill::Browser && !busy, |composer| {
+                        composer
+                            .when_some(self.browser_controls(chat, cx), |c, panel| c.child(panel))
                     })
                     .when(chat.skill == Skill::PowerPoint && !busy, |composer| {
                         composer.child(self.presentation_controls(chat, cx))
@@ -2855,6 +2924,133 @@ impl Desktop {
                                                 })
                                         },
                                     )
+                                    .when(chat.skill == Skill::Browser && !busy, |toolbar| {
+                                        let headless = chat.browser_headless;
+                                        let auto_approve = chat.browser_auto_approve;
+                                        let screenshots = chat.browser_screenshots;
+                                        toolbar
+                                            .child(
+                                                row()
+                                                    .id("browser-headless")
+                                                    .cursor_pointer()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .when(headless, |el| {
+                                                        el.bg(rgb(PALE))
+                                                            .border_color(rgb(ACCENT))
+                                                            .text_color(rgb(ACCENT))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!headless, |el| {
+                                                        el.bg(rgb(0xfafafd))
+                                                            .border_color(rgb(LINE))
+                                                            .text_color(rgb(INK))
+                                                            .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                    })
+                                                    .child(icon(
+                                                        if headless { "eye-off" } else { "eye" },
+                                                        if headless { ACCENT } else { MUTED },
+                                                        13.,
+                                                    ))
+                                                    .child(if headless {
+                                                        "Headless"
+                                                    } else {
+                                                        "Visible window"
+                                                    })
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        let chat = &mut view.chats[view.active];
+                                                        chat.browser_headless =
+                                                            !chat.browser_headless;
+                                                        view.save(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                row()
+                                                    .id("browser-approval")
+                                                    .cursor_pointer()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .when(auto_approve, |el| {
+                                                        el.bg(rgb(PALE))
+                                                            .border_color(rgb(ACCENT))
+                                                            .text_color(rgb(ACCENT))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!auto_approve, |el| {
+                                                        el.bg(rgb(0xfafafd))
+                                                            .border_color(rgb(LINE))
+                                                            .text_color(rgb(INK))
+                                                            .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                    })
+                                                    .child(icon(
+                                                        if auto_approve {
+                                                            "zap"
+                                                        } else {
+                                                            "shield-check"
+                                                        },
+                                                        if auto_approve { ACCENT } else { MUTED },
+                                                        13.,
+                                                    ))
+                                                    .child(if auto_approve {
+                                                        "Auto-approve"
+                                                    } else {
+                                                        "Ask each step"
+                                                    })
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        let chat = &mut view.chats[view.active];
+                                                        chat.browser_auto_approve =
+                                                            !chat.browser_auto_approve;
+                                                        view.save(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                row()
+                                                    .id("browser-screenshots")
+                                                    .cursor_pointer()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .text_xs()
+                                                    .when(screenshots, |el| {
+                                                        el.bg(rgb(PALE))
+                                                            .border_color(rgb(ACCENT))
+                                                            .text_color(rgb(ACCENT))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .when(!screenshots, |el| {
+                                                        el.bg(rgb(0xfafafd))
+                                                            .border_color(rgb(LINE))
+                                                            .text_color(rgb(MUTED))
+                                                            .hover(|h| h.bg(rgb(0xf2f2f7)))
+                                                    })
+                                                    .child(icon(
+                                                        "image",
+                                                        if screenshots { ACCENT } else { MUTED },
+                                                        13.,
+                                                    ))
+                                                    .child(if screenshots {
+                                                        "Screenshots: On"
+                                                    } else {
+                                                        "Screenshots: Off"
+                                                    })
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        let chat = &mut view.chats[view.active];
+                                                        chat.browser_screenshots =
+                                                            !chat.browser_screenshots;
+                                                        view.save(cx);
+                                                    })),
+                                            )
+                                    })
                                     .when(
                                         chat.skill == Skill::General
                                             && chat.project.is_some()
@@ -3221,6 +3417,9 @@ impl Render for Desktop {
                 "Ask to inspect files, propose a reviewed patch, or run tests."
             }
             Skill::Coding => "Discuss code and examples, or open a Project folder to edit files.",
+            Skill::Browser => {
+                "Ask Loccle to open a URL, click, fill forms, or inspect a live web page."
+            }
             _ if self.billing.activating_cloud
                 || (self.provider.is_demo()
                     && self.session.is_some()
@@ -3345,6 +3544,9 @@ impl Render for Desktop {
                     )
                     .when(!turn.coding_events.is_empty(), |turn_col| {
                         turn_col.child(self.coding_activity_group(index, &turn.coding_events, cx))
+                    })
+                    .when(!turn.browser_events.is_empty(), |turn_col| {
+                        turn_col.child(self.browser_activity_group(index, &turn.browser_events, cx))
                     })
                     .when(!answer.is_empty(), |turn_col| {
                         turn_col.child(
@@ -3523,6 +3725,7 @@ mod tests {
                         documents: vec![],
                         decks: vec![],
                         coding_events: vec![],
+                        browser_events: vec![],
                         streaming: "unsaved partial response".into(),
                     }],
                     ..Default::default()
@@ -3593,6 +3796,7 @@ mod tests {
                     documents: vec![],
                     decks: vec![],
                     coding_events: vec![],
+                    browser_events: vec![],
                     streaming: String::new(),
                 },
                 Turn {
@@ -3624,6 +3828,7 @@ mod tests {
                             error: None,
                         }]),
                     ],
+                    browser_events: vec![],
                     streaming: String::new(),
                 },
             ],
@@ -3673,6 +3878,7 @@ mod tests {
             documents: vec![],
             decks: vec![],
             coding_events: vec![],
+            browser_events: vec![],
             streaming: String::new(),
         };
         assert_eq!(turn.answer(), "Diambil dari tabel `transfer`.");
@@ -3752,6 +3958,7 @@ mod tests {
                     documents: vec![],
                     decks: vec![],
                     coding_events: vec![],
+                    browser_events: vec![],
                     streaming: String::new(),
                 }],
                 ..Default::default()
@@ -3818,6 +4025,7 @@ mod tests {
                     documents: vec![],
                     decks: vec![],
                     coding_events: events.clone(),
+                    browser_events: vec![],
                     streaming: String::new(),
                 }],
                 ..Default::default()
@@ -3875,6 +4083,7 @@ mod tests {
                 documents: vec![],
                 decks: vec![],
                 coding_events: vec![],
+                browser_events: vec![],
                 streaming: String::new(),
             }],
             ..Default::default()
@@ -3951,6 +4160,7 @@ mod tests {
                     documents: vec![],
                     decks: vec![deck.clone()],
                     coding_events: vec![],
+                    browser_events: vec![],
                     streaming: String::new(),
                 }],
                 ..Default::default()
@@ -4100,6 +4310,7 @@ mod tests {
                             documents: vec![],
                             decks: vec![],
                             coding_events: vec![],
+                            browser_events: vec![],
                             streaming: String::new(),
                         });
                         view.save(cx);
@@ -4171,6 +4382,7 @@ mod tests {
                             documents: vec![],
                             decks: vec![],
                             coding_events: vec![],
+                            browser_events: vec![],
                             streaming: String::new(),
                         });
                         view.save(cx);
@@ -4212,6 +4424,7 @@ mod tests {
                                     },
                                 ]),
                             ],
+                            browser_events: vec![],
                             streaming: String::new(),
                         });
                         view.expanded_diff = Some((turn_idx, 0));

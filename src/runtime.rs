@@ -66,6 +66,7 @@ pub enum Update {
     Office(crate::office::Pending),
     Presentation(crate::presentation::PendingDeck),
     Coding(CodingActivity),
+    Browser(crate::browser::BrowserActivity),
     MediaDone(PendingImage),
     Progress(&'static str),
     Stopped,
@@ -98,6 +99,7 @@ pub enum RunTools {
     Project(PathBuf),
     CodingChat,
     Coding(coding::Job),
+    Browser(crate::browser::Job),
     Image(ImageJob),
     Motion(crate::motion::Job),
     Office(crate::office::Job),
@@ -245,6 +247,7 @@ pub fn start_with_image(
         | RunTools::Motion(_)
         | RunTools::Presentation(_)
         | RunTools::Coding(_)
+        | RunTools::Browser(_)
             if is_demo =>
         {
             return Err(std::io::Error::other(
@@ -335,6 +338,8 @@ fn run(
         Arc::new(Mutex::new(HashMap::new()));
     let rejected_calls: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut coding_mode = false;
+    let mut browser_mode = false;
+    let mut browser_image_store: Option<crate::artifacts::ImageStore> = None;
     match tools {
         RunTools::None => {}
         RunTools::CodingChat => {
@@ -502,6 +507,76 @@ fn run(
                 }
             }));
         }
+        RunTools::Browser(job) => {
+            browser_mode = true;
+            browser_image_store = job.image_store.clone();
+            config.system_prompt = Some(crate::skills::browser_instructions()?);
+            config.max_iterations = Some(crate::browser::max_iterations());
+            if job.screenshots {
+                config
+                    .tool_context_metadata
+                    .get_or_insert_with(serde_json::Map::new)
+                    .insert("modelSupportsImages".into(), true.into());
+            }
+            config.tools.push(
+                loccle::core::browser_action_tool_with_options(loccle::core::BrowserOptions {
+                    executable_path: job.executable_path.clone(),
+                    headless: job.headless,
+                    timeout: crate::browser::default_timeout(),
+                })
+                .arced(),
+            );
+            config.tool_policies.insert(
+                "browser_action".into(),
+                if job.auto_approve {
+                    ToolPolicy::auto_approved()
+                } else {
+                    ToolPolicy::require_approval()
+                },
+            );
+            if !job.auto_approve {
+                let events = tx.clone();
+                let stop = stop_approval.clone();
+                let rejected_set = Arc::clone(&rejected_calls);
+                config.request_tool_approval = Some(loccle::approval_handler(move |request| {
+                    let events = events.clone();
+                    let stop = stop.clone();
+                    let rejected_set = Arc::clone(&rejected_set);
+                    async move {
+                        let call_id = request.tool_call_id.clone();
+                        let (action, detail) = crate::browser::describe_action(&request.input);
+                        let preview = coding::preview_approval(
+                            &request.tool_name,
+                            &request.input,
+                            std::path::Path::new(""),
+                        );
+                        let (reply, decision) = oneshot::channel();
+                        if events
+                            .try_send(Update::Approval(Approval {
+                                request,
+                                preview,
+                                reply,
+                            }))
+                            .is_err()
+                        {
+                            return ToolApprovalResult::reject("Approval dialog is unavailable.");
+                        }
+                        let result = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => ToolApprovalResult::reject("Run stopped."),
+                            answer = decision => answer.unwrap_or_else(|_| ToolApprovalResult::reject("Approval dismissed.")),
+                        };
+                        if !result.approved && !stop.is_cancelled() {
+                            rejected_set.lock().unwrap().insert(call_id);
+                            let _ = events.try_send(Update::Browser(
+                                crate::browser::BrowserActivity::Rejected { action, detail },
+                            ));
+                        }
+                        result
+                    }
+                }));
+            }
+        }
     }
     if let Some(image_job) = attached_image {
         configure_attached_image(&mut config, image_job);
@@ -519,6 +594,7 @@ fn run(
                 "search_codebase" => "Searching codebase…",
                 "apply_patch" => "Applying patch…",
                 "run_commands" => "Running command…",
+                "browser_action" => crate::browser::progress_label(&tool_call.input),
                 "edit_image" => "Editing image…",
                 "edit_office" => "Updating document…",
                 "render_motion" => "Rendering motion clip…",
@@ -527,6 +603,26 @@ fn run(
                 _ => "Running tool…",
             };
             let _ = tx.try_send(Update::Progress(stage));
+        }
+        AgentEvent::ToolFinished {
+            tool_call, message, ..
+        } if browser_mode => {
+            if sub_rejected.lock().unwrap().remove(&tool_call.tool_call_id) {
+                return;
+            }
+            if tool_call.tool_name == "browser_action" {
+                let result = message.tool_results().next();
+                let output = result.map(|r| &r.output);
+                let is_error = result.and_then(|r| r.is_error).unwrap_or(false);
+                let activity = crate::browser::parse_tool_result(
+                    &tool_call.input,
+                    output,
+                    is_error,
+                    browser_image_store.as_ref(),
+                );
+                let _ = tx.try_send(Update::Browser(activity));
+            }
+            let _ = tx.try_send(Update::Progress("Thinking…"));
         }
         AgentEvent::ToolFinished {
             tool_call, message, ..
@@ -1631,6 +1727,109 @@ mod tests {
         }
         assert!(answer.contains("Hello 世界"));
         assert!(events.recv_blocking().is_err());
+    }
+
+    struct BrowserWorkflowModel;
+
+    impl AgentModel for BrowserWorkflowModel {
+        fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+            assert_eq!(request.tools.len(), 1);
+            assert_eq!(request.tools[0].name, "browser_action");
+            let has_tool = request
+                .messages
+                .iter()
+                .any(|m| m.role == loccle::AgentMessageRole::Tool);
+            let (event, reason) = if has_tool {
+                (
+                    AgentModelEvent::TextDelta {
+                        text: "Browser action was declined by the user.".into(),
+                    },
+                    AgentModelFinishReason::Stop,
+                )
+            } else {
+                (
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(0),
+                        tool_call_id: Some("browser-1".into()),
+                        tool_name: Some("browser_action".into()),
+                        input_text: None,
+                        input: Some(serde_json::json!({
+                            "action": "launch",
+                            "url": "https://example.com"
+                        })),
+                        metadata: None,
+                    },
+                    AgentModelFinishReason::ToolCalls,
+                )
+            };
+            stream::iter([
+                event,
+                AgentModelEvent::Finish {
+                    reason,
+                    request_id: None,
+                    error: None,
+                    error_class: None,
+                    error_retryable: None,
+                },
+            ])
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn browser_skill_requests_approval_and_records_rejection() {
+        let (_stop, updates) = launch(
+            AgentConfig {
+                model: Some(Arc::new(BrowserWorkflowModel)),
+                ..Default::default()
+            },
+            "Open https://example.com".into(),
+            RunTools::Browser(crate::browser::Job {
+                headless: true,
+                auto_approve: false,
+                screenshots: true,
+                executable_path: None,
+                image_store: None,
+            }),
+        )
+        .unwrap();
+
+        let approval = loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) => {}
+                Update::Approval(approval) => break approval,
+                other => panic!("Expected browser approval request, got {other:?}"),
+            }
+        };
+        assert_eq!(approval.request.tool_name, "browser_action");
+        assert!(matches!(
+            approval.preview,
+            ApprovalPreview::BrowserAction {
+                ref action,
+                ref detail,
+                ..
+            } if action == "launch" && detail == "https://example.com"
+        ));
+
+        approval.respond(false);
+
+        let mut saw_rejected = false;
+        let mut reply = String::new();
+        loop {
+            match updates.recv_blocking().unwrap() {
+                Update::Progress(_) => {}
+                Update::Browser(crate::browser::BrowserActivity::Rejected { action, detail }) => {
+                    assert_eq!(action, "launch");
+                    assert_eq!(detail, "https://example.com");
+                    saw_rejected = true;
+                }
+                Update::Text(s) => reply.push_str(&s),
+                Update::Done(_) => break,
+                other => panic!("Unexpected browser update: {other:?}"),
+            }
+        }
+        assert!(saw_rejected);
+        assert!(reply.contains("declined"));
     }
 
     #[test]

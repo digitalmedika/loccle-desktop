@@ -86,7 +86,24 @@ pub fn collect_local_dependencies() -> Vec<DependencyStatus> {
         guidance: None,
     };
 
-    vec![images, office, motion, git]
+    let browser = match crate::browser::detect_chrome() {
+        Ok(path) => DependencyStatus {
+            name: "Browser (Chrome / Chromium)",
+            scope: "Browser skill (optional)",
+            available: true,
+            detail: path.display().to_string(),
+            guidance: None,
+        },
+        Err(err) => DependencyStatus {
+            name: "Browser (Chrome / Chromium)",
+            scope: "Browser skill (optional)",
+            available: false,
+            detail: "Not detected".into(),
+            guidance: Some(err),
+        },
+    };
+
+    vec![images, office, motion, browser, git]
 }
 
 pub fn format_cli_report() -> String {
@@ -152,6 +169,7 @@ mod tests {
         assert!(report.contains("Local image editing"));
         assert!(report.contains("Office (Excel, Word & PowerPoint)"));
         assert!(report.contains("Motion (MP4 & GIF)"));
+        assert!(report.contains("Browser (Chrome / Chromium)"));
         assert!(report.contains("Git"));
     }
 }

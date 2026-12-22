@@ -12,10 +12,11 @@ pub enum Skill {
     Word,
     PowerPoint,
     Coding,
+    Browser,
 }
 
 impl Skill {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
         Self::EditImage,
         Self::GenerateImage,
@@ -25,6 +26,7 @@ impl Skill {
         Self::Word,
         Self::PowerPoint,
         Self::Coding,
+        Self::Browser,
     ];
 
     pub fn office(self) -> bool {
@@ -38,7 +40,12 @@ impl Skill {
     pub fn accepts_image_attachment(self) -> bool {
         matches!(
             self,
-            Self::General | Self::Coding | Self::PowerPoint | Self::EditImage | Self::AiImageEdit
+            Self::General
+                | Self::Coding
+                | Self::Browser
+                | Self::PowerPoint
+                | Self::EditImage
+                | Self::AiImageEdit
         )
     }
 
@@ -57,6 +64,7 @@ impl Skill {
             Self::Word => "Word",
             Self::PowerPoint => "PowerPoint",
             Self::Coding => "Coding",
+            Self::Browser => "Browser",
         }
     }
 
@@ -71,6 +79,7 @@ impl Skill {
             Self::Word => "file-text",
             Self::PowerPoint => "presentation",
             Self::Coding => "code",
+            Self::Browser => "globe",
         }
     }
 
@@ -85,6 +94,7 @@ impl Skill {
             Self::Word => "Revise .docx & reports",
             Self::PowerPoint => "Generate .pptx slide decks",
             Self::Coding => "Diffs, patches & checks",
+            Self::Browser => "Browse, click & inspect web pages",
         }
     }
 }
@@ -104,6 +114,11 @@ pub fn motion_instructions() -> Result<String, String> {
 
 pub fn coding_instructions() -> Result<String, String> {
     loccle::core::parse_agent_skill_markdown(include_str!("../skills/coding/SKILL.md"), "coding")
+        .map(|skill| skill.instructions)
+}
+
+pub fn browser_instructions() -> Result<String, String> {
+    loccle::core::parse_agent_skill_markdown(include_str!("../skills/browser/SKILL.md"), "browser")
         .map(|skill| skill.instructions)
 }
 

@@ -87,6 +87,10 @@ pub enum ApprovalPreview {
     RunCommands {
         commands: Vec<String>,
     },
+    BrowserAction {
+        action: String,
+        detail: String,
+    },
     Other {
         tool_name: String,
         raw: String,
@@ -229,6 +233,10 @@ pub fn preview_approval(tool_name: &str, input: &Value, cwd: &Path) -> ApprovalP
         "run_commands" => ApprovalPreview::RunCommands {
             commands: extract_run_commands(input),
         },
+        "browser_action" => {
+            let (action, detail) = crate::browser::describe_action(input);
+            ApprovalPreview::BrowserAction { action, detail }
+        }
         _ => ApprovalPreview::Other {
             tool_name: tool_name.to_owned(),
             raw,

@@ -1,6 +1,7 @@
 mod artifacts;
 mod auth;
 mod billing;
+mod browser;
 mod coding;
 mod diagnostics;
 mod media;

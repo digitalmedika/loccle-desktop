@@ -268,6 +268,9 @@ impl Desktop {
                 ("Apply patch to project?", "Apply patch", "Reject")
             }
             ApprovalPreview::RunCommands { .. } => ("Run shell command?", "Run command", "Reject"),
+            ApprovalPreview::BrowserAction { .. } => {
+                ("Allow browser action?", "Allow action", "Reject")
+            }
             ApprovalPreview::Other { .. } => ("Allow tool request?", "Allow once", "Deny"),
         };
 
@@ -279,7 +282,9 @@ impl Desktop {
             .border_color(rgb(ACCENT))
             .bg(rgb(PALE))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().text_xs().child(format!("Folder: {root}")));
+            .when(!root.is_empty(), |el| {
+                el.child(div().text_xs().child(format!("Folder: {root}")))
+            });
 
         match &approval.preview {
             ApprovalPreview::ReadFiles { paths, raw } => {
@@ -372,6 +377,31 @@ impl Desktop {
                             .child(column().gap_1().children(commands.iter().map(|cmd| {
                                 div().child(format!("$ {cmd}"))
                             }))),
+                    );
+            }
+            ApprovalPreview::BrowserAction { action, detail } => {
+                panel = panel
+                    .child(div().text_xs().text_color(rgb(0x9a3412)).child(
+                        "Runs in a temporary local Chrome profile. Page content is treated as untrusted data.",
+                    ))
+                    .child(
+                        row()
+                            .gap_2()
+                            .bg(white())
+                            .rounded_md()
+                            .p_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(PALE))
+                                    .text_color(rgb(ACCENT))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(crate::browser::action_label(action)),
+                            )
+                            .child(div().flex_1().truncate().child(detail.clone())),
                     );
             }
             ApprovalPreview::Other { tool_name, raw } => {
