@@ -302,21 +302,35 @@ impl Desktop {
         let reuse = output.clone();
         let to_motion = output.clone();
         let preview_id = output.id();
-        let show_image = |label: &'static str, path: PathBuf| {
+        let side_by_side = source.is_some() && !self.narrow_window;
+        let show_image = |label: &'static str, image: &ImageFile, path: PathBuf| {
+            let ratio = image.width.max(1) as f32 / image.height.max(1) as f32;
             column()
-                .flex_1()
+                .when(side_by_side, |panel| panel.flex_1())
+                .when(!side_by_side, |panel| panel.w_full())
                 .min_w_0()
                 .gap_1()
                 .child(div().text_xs().text_color(rgb(MUTED)).child(label))
                 .child(
                     div()
+                        .relative()
+                        .w_full()
+                        .max_w(px(420. * ratio))
+                        .aspect_ratio(ratio)
+                        .self_center()
                         .rounded_md()
                         .bg(rgb(0xf0f0f5))
-                        .h(px(200.))
                         .overflow_hidden()
-                        .child(img(path).size_full().object_fit(ObjectFit::Contain)),
+                        .child(
+                            img(path)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
         };
+        let output_label = if source.is_some() { "After" } else { "Preview" };
         column()
             .gap_2()
             .p_3()
@@ -336,22 +350,18 @@ impl Desktop {
             .when(shown, |card| match self.storage.as_ref() {
                 Some(storage) => {
                     let store = storage.artifacts();
-                    let compare = if self.narrow_window {
-                        column()
-                            .gap_2()
-                            .when_some(source, |col, source| {
-                                col.child(show_image("Before", store.path(source)))
-                            })
-                            .child(show_image("After", store.path(output)))
+                    let compare = if side_by_side {
+                        row().items_start()
                     } else {
-                        row()
-                            .items_start()
-                            .when_some(source, |row, source| {
-                                row.child(show_image("Before", store.path(source)))
-                            })
-                            .child(show_image("After", store.path(output)))
+                        column().gap_2()
                     };
-                    card.child(compare)
+                    card.child(
+                        compare
+                            .when_some(source, |layout, source| {
+                                layout.child(show_image("Before", source, store.path(source)))
+                            })
+                            .child(show_image(output_label, output, store.path(output))),
+                    )
                 }
                 None => card,
             })
@@ -361,7 +371,13 @@ impl Desktop {
                     .child(
                         Button::new(format!("compare-{id}"))
                             .ghost()
-                            .label(if shown { "Hide preview" } else { "Compare" })
+                            .label(if shown {
+                                "Hide preview"
+                            } else if source.is_some() {
+                                "Compare"
+                            } else {
+                                "Show preview"
+                            })
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.preview =
                                     (view.preview != Some(preview_id)).then_some(preview_id);
