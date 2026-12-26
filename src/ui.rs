@@ -419,8 +419,6 @@ struct Chat {
     #[serde(default)]
     coding_checkpoints: bool,
     #[serde(default)]
-    visual_review: bool,
-    #[serde(default)]
     design_notes: Vec<String>,
     #[serde(default)]
     browser_headless: bool,
@@ -1344,7 +1342,7 @@ impl Desktop {
                     root,
                     mode: chat.coding_mode,
                     review_page: self.storage.as_ref().map(Storage::design_review),
-                    visual_review: self.storage.as_ref().filter(|_| chat.visual_review).map(Storage::artifacts),
+                    visual_review: self.storage.as_ref().map(Storage::artifacts),
                     checkpoints: chat.coding_checkpoints,
                 }),
                 None => RunTools::CodingChat,
@@ -3686,16 +3684,7 @@ impl Render for Desktop {
                                     ),
                             )
                             .when_some(chat.project.clone().filter(|_| chat.skill == Skill::Coding), |bar, root| {
-                                bar.when(chat.coding_mode != crate::coding::CodingMode::Plan && self.run.is_none(), |bar| {
-                                    bar.child(Button::new("visual-review").ghost()
-                                        .label(if chat.visual_review { "Send screenshots to AI: On" } else { "Send screenshots to AI: Off" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let chat = &mut this.chats[this.active];
-                                            chat.visual_review = !chat.visual_review;
-                                            this.save(cx);
-                                            cx.notify();
-                                        })))
-                                }).child(Button::new("qa-panel").ghost().label("Visual QA")
+                                bar.child(Button::new("qa-panel").ghost().label("Visual QA")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.qa = if this.qa.is_some() { None } else { Some(qa::Panel::new(window,cx)) };
                                         cx.notify();

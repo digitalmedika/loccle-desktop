@@ -429,7 +429,9 @@ fn run(
                     crate::design_review::configure(&mut config, root.clone(), page, tx.clone());
                 }
                 if let Some(store) = job.visual_review {
-                    crate::design_review::visual::configure(&mut config, root.clone(), Some((store, tx.clone())));
+                    crate::design_review::visual::configure(
+                        &mut config, root.clone(), &prompt, Some((store, tx.clone())),
+                    );
                 }
             }
 

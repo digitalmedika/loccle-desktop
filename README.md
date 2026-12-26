@@ -243,8 +243,11 @@ before writing, and run approved verification commands.
   for the same target, dimensions and actions. **Failed** indicates overflow,
   broken images or JS/console errors; **Warning** indicates blocked requests or
   incomplete actions. **Passed** covers only these checks, not design quality.
-- For web UI tasks, enable **Send screenshots to AI** once per project chat
-  to let the agent inspect desktop, tablet or mobile screenshots using
+- Ask for visual verification anywhere in a project Coding message, in any language
+  the model understands. For example: `Coba lihat tampilan index.html di HP, apakah teksnya terpotong?`
+  The model interprets intent, not keywords. It must quote the current request
+  and is instructed to ask if unclear. The agent uses a separate Chrome session,
+  not the manual preview's live state. It can inspect screenshots using
   `verify_web_design` outside PLAN. Requires Chrome/Chromium (`CHROME_PATH`)
   and an image-capable model. Screenshots and layout metrics go to the chat
   provider. Screenshots are also saved as chat images. Each fresh Chrome
