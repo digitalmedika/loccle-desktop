@@ -12,7 +12,7 @@ pub(super) struct Panel {
     session: Option<session::Session>,
     target: String,
     mobile: bool,
-    frame: Option<Arc<Image>>,
+    frame: Option<Arc<RenderImage>>,
     selector: Option<String>,
     line: Option<usize>,
     geometry: session::Geometry,
@@ -25,6 +25,12 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn clear_frame(&mut self, cx: &mut App) {
+        if let Some(old) = self.frame.take() {
+            cx.drop_image(old, None);
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.session.is_some()
     }
@@ -123,7 +129,7 @@ impl Desktop {
         };
         panel.target = panel.address.read(cx).value().trim().to_string();
         panel.session = None;
-        panel.frame = None;
+        panel.clear_frame(cx);
         panel.selector = None;
         panel.geometry = session::Geometry::default();
         panel.mobile = mobile;
@@ -139,8 +145,30 @@ impl Desktop {
         let sender = session.input.clone();
         panel.session = Some(session);
         panel.sync_pins(&self.chats[self.active].design_notes);
+        let renderer = cx.svg_renderer();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            while let Ok(result) = frames.recv().await {
+            let mut previous: Option<Arc<Image>> = None;
+            while let Ok(mut result) = frames.recv().await {
+                // Keep the current frame visible while decoding the next one off the UI thread.
+                let mut ready = None;
+                if let Ok(frame) = &mut result
+                    && !previous.as_ref().is_some_and(|old| old.bytes == frame.jpeg)
+                {
+                    let encoded = jpeg(std::mem::take(&mut frame.jpeg));
+                    let source = encoded.clone();
+                    let renderer = renderer.clone();
+                    match executor
+                        .spawn(async move { source.to_image_data(renderer) })
+                        .await
+                    {
+                        Ok(image) => {
+                            previous = Some(encoded);
+                            ready = Some(image);
+                        }
+                        Err(_) => continue,
+                    }
+                }
                 if this
                     .update(cx, |this, cx| {
                         let Some(p) = this.qa.as_mut().filter(|p| {
@@ -152,10 +180,10 @@ impl Desktop {
                         };
                         match result {
                             Ok(frame) => {
-                                if !p.frame.as_ref().is_some_and(|old| old.bytes == frame.jpeg)
-                                    && let Some(old) = p.frame.replace(jpeg(frame.jpeg))
+                                if let Some(image) = ready
+                                    && let Some(old) = p.frame.replace(image)
                                 {
-                                    ImageSource::Image(old).remove_asset(cx);
+                                    cx.drop_image(old, None);
                                 }
                                 p.geometry = frame.geometry;
                                 if p.mark
@@ -169,7 +197,7 @@ impl Desktop {
                             Err(e) => {
                                 p.error = Some(e.to_string());
                                 p.session = None;
-                                p.frame = None;
+                                p.clear_frame(cx);
                                 p.selector = None;
                             }
                         }
@@ -213,7 +241,9 @@ impl Desktop {
                         .child("Visual QA")
                         .child(Button::new("qa-close").ghost().label("Close").on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.qa = None;
+                                if let Some(mut panel) = this.qa.take() {
+                                    panel.clear_frame(cx);
+                                }
                                 cx.notify();
                             }),
                         )),
@@ -252,7 +282,7 @@ impl Desktop {
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
                                 p.session = None;
-                                p.frame = None;
+                                p.clear_frame(cx);
                                 p.selector = None;
                             }
                             cx.notify();
