@@ -418,6 +418,8 @@ struct Chat {
     #[serde(default)]
     coding_checkpoints: bool,
     #[serde(default)]
+    visual_review: bool,
+    #[serde(default)]
     browser_headless: bool,
     #[serde(default)]
     browser_auto_approve: bool,
@@ -1329,6 +1331,8 @@ impl Desktop {
                 Some(root) => RunTools::Coding(crate::coding::Job {
                     root,
                     mode: chat.coding_mode,
+                    review_page: self.storage.as_ref().map(Storage::design_review),
+                    visual_review: self.storage.as_ref().filter(|_| chat.visual_review).map(Storage::artifacts),
                     checkpoints: chat.coding_checkpoints,
                 }),
                 None => RunTools::CodingChat,
@@ -1529,7 +1533,7 @@ impl Desktop {
                             }
                             Update::Image(output) => {
                                 if this.run.as_ref().is_some_and(|run| run.stop.is_some()) {
-                                    if this.active == id {
+                                    if this.active == id && chat.skill != Skill::Coding {
                                         this.preview = Some(output.file().id());
                                     }
                                     turn.images.push(output.keep());
@@ -3640,7 +3644,28 @@ impl Render for Desktop {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(title),
                                     ),
-                            ),
+                            )
+                            .when_some(chat.project.clone().filter(|_| chat.skill == Skill::Coding), |bar, root| {
+                                bar.when(chat.coding_mode != crate::coding::CodingMode::Plan && self.run.is_none(), |bar| {
+                                    bar.child(Button::new("visual-review").ghost()
+                                        .label(if chat.visual_review { "Send screenshots to AI: On" } else { "Send screenshots to AI: Off" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let chat = &mut this.chats[this.active];
+                                            chat.visual_review = !chat.visual_review;
+                                            this.save(cx);
+                                            cx.notify();
+                                        })))
+                                }).child(Button::new("design-review").ghost().label("Pratinjau web")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let result = this.storage.as_ref()
+                                            .ok_or_else(|| std::io::Error::other("Workspace tidak tersedia"))
+                                            .and_then(|storage| crate::design_review::open(&storage.design_review(), &root, "index.html"));
+                                        if let Err(error) = result {
+                                            this.error = Some(format!("Gagal membuka pratinjau: {error}"));
+                                            cx.notify();
+                                        }
+                                    })))
+                            }),
                     )
                     .when_some(
                         chat.project.clone().filter(|path| !path.is_dir()),

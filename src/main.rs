@@ -3,6 +3,7 @@ mod auth;
 mod billing;
 mod browser;
 mod coding;
+mod design_review;
 mod diagnostics;
 mod media;
 mod motion;

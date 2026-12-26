@@ -422,6 +422,14 @@ fn run(
                 config.tools.push(loccle::core::run_commands_tool().arced());
             }
             config.tool_policies = job.mode.tool_policies();
+            if job.mode != CodingMode::Plan {
+                if let Some(page) = job.review_page {
+                    crate::design_review::configure(&mut config, root.clone(), page);
+                }
+                if let Some(store) = job.visual_review {
+                    crate::design_review::visual::configure(&mut config, root.clone(), Some((store, tx.clone())));
+                }
+            }
 
             // Capture exact pre-edit diffs right before apply_patch runs (works in AUTO, VIBE, and SAFE modes).
             let hook_diffs = Arc::clone(&pending_diffs);
@@ -594,6 +602,8 @@ fn run(
                 "search_codebase" => "Searching codebase…",
                 "apply_patch" => "Applying patch…",
                 "run_commands" => "Running command…",
+                "open_web_preview" => "Membuka pratinjau web…",
+                "verify_web_design" => "Memeriksa tampilan web di Chrome…",
                 "browser_action" => crate::browser::progress_label(&tool_call.input),
                 "edit_image" => "Editing image…",
                 "edit_office" => "Updating document…",
@@ -1183,6 +1193,8 @@ mod tests {
             RunTools::Coding(coding::Job {
                 root: project.clone(),
                 mode: CodingMode::Safe,
+                review_page: None,
+                visual_review: None,
                 checkpoints: false,
             }),
         )
@@ -1229,6 +1241,8 @@ mod tests {
             RunTools::Coding(coding::Job {
                 root: project.clone(),
                 mode: CodingMode::Safe,
+                review_page: None,
+                visual_review: None,
                 checkpoints: true,
             }),
         )
@@ -1306,6 +1320,8 @@ mod tests {
             RunTools::Coding(coding::Job {
                 root: project.clone(),
                 mode: CodingMode::Safe,
+                review_page: None,
+                visual_review: None,
                 checkpoints: false,
             }),
         )
@@ -1386,6 +1402,8 @@ mod tests {
             RunTools::Coding(coding::Job {
                 root: project.clone(),
                 mode: CodingMode::Auto,
+                review_page: None,
+                visual_review: None,
                 checkpoints: false,
             }),
         )
@@ -1427,6 +1445,8 @@ mod tests {
             RunTools::Coding(coding::Job {
                 root: project.clone(),
                 mode: CodingMode::Vibe,
+                review_page: None,
+                visual_review: None,
                 checkpoints: false,
             }),
         )
@@ -1479,6 +1499,8 @@ mod tests {
             RunTools::Coding(coding::Job {
                 root: project,
                 mode: CodingMode::Plan,
+                review_page: None,
+                visual_review: None,
                 checkpoints: false,
             }),
         )

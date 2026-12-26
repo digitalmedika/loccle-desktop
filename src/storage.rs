@@ -79,6 +79,10 @@ impl Storage {
         crate::office::Store(self.directory.join("office"))
     }
 
+    pub fn design_review(&self) -> PathBuf {
+        self.directory.join("design-review.html")
+    }
+
     pub fn presentations(&self) -> crate::presentation::Store {
         crate::presentation::Store(self.directory.join("presentations"))
     }

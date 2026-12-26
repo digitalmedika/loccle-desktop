@@ -223,6 +223,21 @@ before writing, and run approved verification commands.
 - In a **Project**, Coding registers workspace-scoped SDK tools (`read_files`,
   `search_codebase`, `apply_patch`, and `run_commands`). File reads and edits
   enforce `PathScope::WorkspaceOnly`.
+- For web UI tasks, enable **Send screenshots to AI** once per project chat
+  to let the agent inspect desktop, tablet or mobile screenshots using
+  `verify_web_design` outside PLAN. Requires Chrome/Chromium (`CHROME_PATH`)
+  and an image-capable model. Screenshots and layout metrics go to the chat
+  provider. Screenshots are also saved as chat images. Each fresh Chrome
+  profile supports scrolling and up to eight ordered CSS-selector steps:
+  fill empty text fields with dummy data, change native dropdowns, click
+  non-form buttons, disclosure summaries or fragment links. The agent can
+  compare captures before/after changes and with an attached reference.
+  Reports include uncaught exception and console error counts. Use only
+  trusted projects with test data: even non-submit controls can cause writes.
+  Page scripts still run. Request filtering can prevent external assets,
+  cross-origin APIs and non-GET/HEAD requests from loading normally.
+  `cargo test configured_vision_review -- --ignored` uses the configured
+  provider to read a random code from a synthetic screenshot (billable).
 - Choose a Coding mode matching `loccle-cli`:
   - **AUTO** *(default)*: auto-approves reads, searches, workspace patches, and
     commands.

@@ -188,6 +188,8 @@ impl CodingMode {
 #[derive(Clone, Debug)]
 pub struct Job {
     pub root: PathBuf,
+    pub review_page: Option<PathBuf>,
+    pub visual_review: Option<crate::artifacts::ImageStore>,
     pub mode: CodingMode,
     pub checkpoints: bool,
 }

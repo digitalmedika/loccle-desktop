@@ -8,7 +8,8 @@ roxmltree = "0.21.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 gpui-kit = "0.13.0"
 loccle = { path = "../loccle", features = ["sqlite"] }
-tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "process", "fs"] }
+tokio-tungstenite = "0.30"
 futures = "0.3"
 async-channel = "2"
 dotenvy = "0.15"

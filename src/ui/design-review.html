@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Loccle · Pratinjau web</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; height:100dvh; display:flex; flex-direction:column; font:14px system-ui; color:#242532; background:#f4f4f8 }
+  header, footer, form, article { display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+  header, footer { background:white; padding:10px 14px }
+  form { flex:1; min-width:min(320px,100%) }
+  input, button, select { font:inherit; border:1px solid #dddde8; border-radius:8px; background:white; padding:8px; color:inherit }
+  input { flex:1; min-width:100px }
+  button { cursor:pointer }
+  button:hover { border-color:#6155cc }
+  [aria-pressed=true], button[type=submit], .pin { background:#6155cc; color:white }
+  main { flex:1; overflow:auto; padding:10px }
+  #stage { margin:auto; height:100%; position:relative; background:white }
+  iframe, #layer { position:absolute; inset:0; width:100%; height:100%; border:none }
+  #layer { cursor:crosshair; background:#6155cc08 }
+  .pin { position:absolute; transform:translate(-50%,-50%); border:2px solid white; border-radius:50%; min-width:30px; padding:4px; box-shadow:0 2px 8px #24253266 }
+  #notes { overflow:auto; max-height:24vh; background:white }
+  article { padding:6px 14px; border-top:1px solid #eee; overflow-wrap:anywhere }
+  article span, #hint { flex:1 }
+  small { color:#606079 }
+  [hidden] { display:none }
+</style>
+<header>
+  <strong>Loccle</strong>
+  <form id="navigate">
+    <input id="address" aria-label="Alamat halaman" required placeholder="index.html atau http://localhost:5173">
+    <button type="submit">Buka / muat ulang</button>
+  </form>
+  <select id="width" aria-label="Lebar tampilan">
+    <option value="">Otomatis</option><option value="390">Ponsel · 390</option>
+    <option value="768">Tablet · 768</option><option value="1440">Desktop · 1440</option>
+  </select>
+  <button id="mark" aria-pressed="false" disabled>Tandai desain</button>
+</header>
+<main>
+  <div id="stage">
+    <iframe title="Pratinjau situs" sandbox="allow-forms allow-scripts" referrerpolicy="no-referrer"></iframe>
+    <div id="layer" hidden></div>
+  </div>
+</main>
+<footer>
+  <small id="hint" role="status"></small>
+  <button id="copy" disabled>Salin catatan</button>
+</footer>
+<section id="notes" aria-label="Catatan desain"></section>
+<script>
+  const $ = id => document.getElementById(id);
+  const frame = document.querySelector('iframe');
+  const params = new URLSearchParams(location.hash.slice(1));
+  const root = new URL(params.get('root') || location.hash.slice(1));
+  const interaction = 'Gunakan data uji. Formulir bisa mengirim data nyata. Jika halaman kosong, coba server lokal atau periksa izin iframe.';
+  const marking = 'Klik bagian yang perlu diperbaiki. Pin mengikuti posisi layar, bukan elemen. Sebutkan bagian atau posisi gulir dalam catatan.';
+  let key, notes = [];
+
+  function target(value) {
+    const url = new URL(value.trim(), root);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
+    if (root.protocol === 'file:' && url.href.startsWith(root.href) && /\.html?$/i.test(url.pathname)) return url;
+    throw new Error('Pilih HTML dalam proyek atau URL HTTP(S).');
+  }
+
+  function mode(active) {
+    $('layer').hidden = !active;
+    frame.inert = active;
+    $('mark').setAttribute('aria-pressed', String(active));
+    $('mark').textContent = active ? 'Kembali berinteraksi' : 'Tandai desain';
+    $('hint').textContent = active ? marking : interaction;
+    render();
+  }
+
+  function describe(note, i) {
+    return `${i+1}. [${note.w}×${note.h}, x:${note.x}, y:${note.y}] ${note.text}`;
+  }
+
+  function render() {
+    $('layer').replaceChildren();
+    $('notes').replaceChildren();
+    $('copy').disabled = !notes.length;
+    notes.forEach((note, i) => {
+      const row = document.createElement('article');
+      const label = document.createElement('span');
+      label.textContent = describe(note, i);
+      const remove = document.createElement('button');
+      remove.textContent = 'Hapus';
+      remove.onclick = () => { notes.splice(i, 1); save(); };
+      row.append(label, remove);
+      $('notes').append(row);
+      if (note.w !== frame.clientWidth) return;
+      const pin = document.createElement('button');
+      pin.className = 'pin';
+      pin.textContent = i+1;
+      pin.title = note.text;
+      pin.style.left = `clamp(16px, ${note.x}px, 100% - 16px)`;
+      pin.style.top = `clamp(16px, ${note.y}px, 100% - 16px)`;
+      pin.onclick = event => {
+        event.stopPropagation();
+        const text = prompt('Edit catatan', note.text)?.trim();
+        if (text) { note.text = text; save(); }
+      };
+      $('layer').append(pin);
+    });
+  }
+
+  function save() {
+    render();
+    try { localStorage.setItem(key, JSON.stringify(notes)); }
+    catch { $('hint').textContent = 'Penyimpanan browser tidak tersedia. Salin catatan sebelum keluar.'; }
+  }
+
+  function navigate() {
+    let url;
+    try { url = target($('address').value); }
+    catch { $('hint').textContent = 'Masukkan file HTML dalam proyek atau URL HTTP(S).'; return; }
+    key = JSON.stringify([root.href, url.href]);
+    notes = [];
+    try { notes = JSON.parse(localStorage.getItem(key)) || []; } catch {}
+    frame.src = url.href;
+    $('mark').disabled = false;
+    mode(false);
+  }
+
+  $('navigate').onsubmit = event => { event.preventDefault(); navigate(); };
+  $('width').onchange = () => { $('stage').style.width = $('width').value ? $('width').value+'px' : '100%'; };
+  new ResizeObserver(render).observe(frame);
+  $('mark').onclick = () => mode($('layer').hidden);
+  $('layer').onclick = event => {
+    const text = prompt('Bagian mana yang perlu diperbaiki?')?.trim();
+    if (!text) return;
+    notes.push({x:event.offsetX, y:event.offsetY, w:frame.clientWidth, h:frame.clientHeight, text});
+    save();
+  };
+  $('copy').onclick = async () => {
+    const page = new URL(frame.src);
+    const text = [`Catatan desain: ${page.pathname}`, ...notes.map(describe)].join('\n');
+    try { await navigator.clipboard.writeText(text); $('hint').textContent = 'Catatan disalin. Tempel ke chat Loccle.'; }
+    catch { prompt('Salin catatan', text); }
+  };
+  $('address').value = params.get('target') || 'index.html';
+  navigate();
+</script>
+</html>

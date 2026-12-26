@@ -4220,6 +4220,7 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "url",
  "uuid",
