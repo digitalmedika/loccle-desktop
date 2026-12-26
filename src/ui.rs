@@ -1591,6 +1591,10 @@ impl Desktop {
                                 }
                             }
                             Update::Coding(activity) => {
+                                if show_qa && let crate::coding::CodingActivity::PatchApplied { diffs } = &activity
+                                    && let Some(panel) = &mut this.qa {
+                                    panel.after_patch(diffs);
+                                }
                                 turn.coding_events.push(activity);
                             }
                             Update::Browser(activity) => {
@@ -3695,7 +3699,7 @@ impl Render for Desktop {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.qa = if this.qa.is_some() { None } else { Some(qa::Panel::new(window,cx)) };
                                         cx.notify();
-                                    }))).child(Button::new("design-review").ghost().label("Pratinjau web")
+                                    }))).child(Button::new("design-review").ghost().label("Web Preview")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let result = this.storage.as_ref()
                                             .ok_or_else(|| std::io::Error::other("Workspace tidak tersedia"))

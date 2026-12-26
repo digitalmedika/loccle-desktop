@@ -225,14 +225,18 @@ before writing, and run approved verification commands.
   enforce `PathScope::WorkspaceOnly`.
 - **Visual QA** opens a right panel (overlay in narrow windows). The agent's
   `open_web_preview` requests use this panel when Chrome is installed, without
-  replacing a running preview. **Pratinjau web** still opens an external browser.
+  replacing a running preview. **Web Preview** still opens an external browser.
   Enter a project HTML path or loopback URL, choose **Desktop** or **Mobile**,
-  click a field and use **Insert** for test text. These are Chrome snapshots
-  updated after interactions, not continuous video. **Refresh** captures the
-  current state; choose a device again to reload in a fresh profile.
-  **Mark element** records a CSS selector for the initial page target. Selectors
-  may change after edits. Notes persist per chat. **Fix all notes · prepare draft**
-  appends them to the composer for review; it does not send automatically.
+  click a field and type text, use Backspace, or use **Insert**. Chrome snapshots
+  update after input and periodically while idle (150 ms between captures).
+  **Auto reload** is off by default. Turning it on reloads the page after agent
+  frontend patches and may reset form data. Choose a device to start a fresh profile.
+  **Mark element** highlights the element under the pointer. Click to record a
+  selector. Unique literal IDs in static HTML may show an estimated source line.
+  Numbered pins track matching selectors for the initial target and device as
+  you scroll. Selectors may change after edits. Notes persist per chat.
+  **Draft fix** and **Fix all notes · prepare draft** prepare a message for review,
+  requesting a follow-up check if visual review is enabled. Neither auto-sends.
   Manual preview frames are local only. Use trusted pages and test data.
 - Agent checks show temporary frames before selector steps and save the final
   capture in chat. Drag across a capture to compare it with the previous one

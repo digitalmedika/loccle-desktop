@@ -6,13 +6,32 @@ pub enum Input {
     Inspect(f32, f32),
     Scroll(i32),
     Type(String),
+    Backspace,
+    Reload,
     Refresh,
 }
 
-pub type Frame = (Vec<u8>, Option<String>);
+#[derive(Default, Clone)]
+pub struct Overlay {
+    pub hover: Option<(f32, f32)>,
+    pub pins: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Deserialize, Default, PartialEq)]
+pub struct Geometry {
+    pub hover: Option<[f32; 4]>,
+    pub pins: Vec<(usize, f32, f32)>,
+}
+
+pub struct Frame {
+    pub jpeg: Vec<u8>,
+    pub selection: Option<(String, Option<usize>)>,
+    pub geometry: Geometry,
+}
 
 pub struct Session {
     pub input: Sender<Input>,
+    pub overlay: tokio::sync::watch::Sender<Overlay>,
     _stop: tokio_util::sync::DropGuard,
 }
 
@@ -23,7 +42,8 @@ pub fn start(
 ) -> Result<(Session, Receiver<Result<Frame>>)> {
     let root = root.canonicalize()?;
     let url = super::super::resolve(&root, target)?;
-    let (input, events) = async_channel::bounded(4);
+    let (input, events) = async_channel::bounded(128);
+    let (overlay, state) = tokio::sync::watch::channel(Overlay::default());
     let (frames, output) = async_channel::bounded(2);
     let stop = tokio_util::sync::CancellationToken::new();
     let guard = stop.clone().drop_guard();
@@ -38,7 +58,7 @@ pub fn start(
                     rt.block_on(async {
                         tokio::select! {
                             _ = stop.cancelled() => Ok(()),
-                            result = run(root,url,mobile,events,&frames) => result,
+                            result = run(root,url,mobile,events,state,&frames) => result,
                         }
                     })
                 });
@@ -49,6 +69,7 @@ pub fn start(
     Ok((
         Session {
             input,
+            overlay,
             _stop: guard,
         },
         output,
@@ -60,6 +81,7 @@ async fn run(
     url: Url,
     mobile: bool,
     events: Receiver<Input>,
+    state: tokio::sync::watch::Receiver<Overlay>,
     frames: &Sender<Result<Frame>>,
 ) -> Result<()> {
     let timeout = crate::browser::default_timeout();
@@ -73,23 +95,101 @@ async fn run(
         }),
     )
     .await??;
-    let mut event = Input::Refresh;
+    let mut previous: Option<(Vec<u8>, Geometry)> = None;
     loop {
-        let frame = tokio::time::timeout(timeout, interact(&mut page, event)).await??;
-        frames.send(Ok(frame)).await.map_err(|_| "Preview closed")?;
-        // Pump CDP while idle so Fetch interception does not stall deferred resources.
-        event = loop {
-            tokio::select! {
-                next = events.recv() => break next?,
-                _ = sleep(Duration::from_millis(250)) => {
-                    tokio::time::timeout(timeout,page.call("Runtime.getHeapUsage",json!({}))).await??;
-                }
-            }
+        let event = tokio::select! {
+            next = events.recv() => next?,
+            _ = sleep(Duration::from_millis(150)) => Input::Refresh,
         };
+        let mut selection = tokio::time::timeout(timeout, interact(&mut page, event)).await??;
+        // Drain rapid typing before encoding another JPEG. Never skip a selection.
+        for _ in 0..32 {
+            if selection.is_some() {
+                break;
+            }
+            let Ok(next) = events.try_recv() else { break };
+            selection = tokio::time::timeout(timeout, interact(&mut page, next)).await??;
+        }
+        let overlay = state.borrow().clone();
+        let geometry = tokio::time::timeout(timeout, locate(&mut page, &overlay)).await??;
+        let jpeg = tokio::time::timeout(timeout, page.frame()).await??;
+        if selection.is_none()
+            && previous
+                .as_ref()
+                .is_some_and(|(bytes, rects)| bytes == &jpeg && rects == &geometry)
+        {
+            continue;
+        }
+        previous = Some((jpeg.clone(), geometry.clone()));
+        frames
+            .send(Ok(Frame {
+                jpeg,
+                selection,
+                geometry,
+            }))
+            .await
+            .map_err(|_| "Preview closed")?;
     }
 }
 
-async fn interact(page: &mut Page, event: Input) -> Result<Frame> {
+async fn locate(page: &mut Page, overlay: &Overlay) -> Result<Geometry> {
+    if overlay.hover.is_none() && overlay.pins.is_empty() {
+        return Ok(Geometry::default());
+    }
+    let js = r#"((point,notes)=>{
+        const w=innerWidth,h=innerHeight,pins=[];
+        const el=point && document.elementFromPoint(point[0]*w,point[1]*h);
+        const r=el?.getBoundingClientRect();
+        for(const [id,css] of notes){
+            try {
+                const nodes=document.querySelectorAll(css);
+                if(nodes.length!==1) continue;
+                const b=nodes[0].getBoundingClientRect();
+                if(b.width && b.height && b.bottom>0 && b.right>0 && b.top<h && b.left<w)
+                    pins.push([id,Math.max(0,b.left/w),Math.max(0,b.top/h)]);
+            } catch {}
+        }
+        return {hover:r?[r.left/w,r.top/h,r.width/w,r.height/h]:null,pins};
+    })"#;
+    let value = page
+        .evaluate(&format!(
+            "{js}({},{})",
+            json!(overlay.hover),
+            json!(overlay.pins)
+        ))
+        .await?;
+    Ok(serde_json::from_value(value)?)
+}
+
+// A hint only: compiled templates and generated IDs need source inspection by the agent.
+fn source_line(page: &Page, selector: &str) -> Option<usize> {
+    let id = selector.strip_prefix('#')?;
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return None;
+    }
+    let path = page.url.to_file_path().ok()?.canonicalize().ok()?;
+    if !path.starts_with(&page.root) || path.metadata().ok()?.len() > 2_000_000 {
+        return None;
+    }
+    let html = std::fs::read_to_string(path).ok()?;
+    let mut found = None;
+    for quote in ['"', '\''] {
+        for (i, _) in html.match_indices(&format!("id={quote}{id}{quote}")) {
+            if html[..i].ends_with(char::is_whitespace) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(1 + html[..i].matches('\n').count());
+            }
+        }
+    }
+    found
+}
+
+async fn interact(page: &mut Page, event: Input) -> Result<Option<(String, Option<usize>)>> {
     let mut selector = None;
     match event {
         Input::Inspect(x, y) | Input::Click(x, y) => {
@@ -117,7 +217,7 @@ async fn interact(page: &mut Page, event: Input) -> Result<Frame> {
                 selector = value
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() < 1024)
-                    .map(str::to_owned);
+                    .map(|s| (s.to_owned(), source_line(page, s)));
             } else {
                 for kind in ["mousePressed", "mouseReleased"] {
                     page.call(
@@ -135,16 +235,62 @@ async fn interact(page: &mut Page, event: Input) -> Result<Frame> {
         Input::Type(text) => {
             page.call("Input.insertText", json!({"text":text})).await?;
         }
+        Input::Backspace => {
+            for kind in ["rawKeyDown", "keyUp"] {
+                page.call("Input.dispatchKeyEvent", json!({"type":kind,"key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8})).await?;
+            }
+        }
+        Input::Reload => {
+            page.call("Page.reload", json!({"ignoreCache":true}))
+                .await?;
+            // Pump Fetch during navigation; the old JS context may disappear.
+            for _ in 0..80 {
+                sleep(Duration::from_millis(50)).await;
+                if page
+                    .evaluate("document.readyState === 'complete'")
+                    .await
+                    .is_ok_and(|v| v == true)
+                {
+                    break;
+                }
+            }
+        }
         Input::Refresh => {}
     }
-    page.evaluate("new Promise(resolve=>setTimeout(resolve,180))")
-        .await?;
-    Ok((page.frame().await?, selector))
+    Ok(selector)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires Chrome"]
+    async fn chrome_live_frames_and_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.html");
+        std::fs::write(&path,"<!doctype html><body style='height:2000px'><div id='item' style='margin-top:500px'>Test</div>").unwrap();
+        let (session, frames) = start(tmp.path().to_owned(), "index.html", false).unwrap();
+        session
+            .overlay
+            .send_modify(|state| state.pins.push((1, "#item".into())));
+        let next = || async {
+            tokio::time::timeout(Duration::from_secs(10), frames.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        };
+        let first = next().await;
+        session.input.send(Input::Scroll(300)).await.unwrap();
+        let second = next().await;
+        assert!(first.geometry.pins[0].2 > second.geometry.pins[0].2);
+        std::fs::write(path, "<!doctype html><body style='background:red'>Updated").unwrap();
+        session.input.send(Input::Reload).await.unwrap();
+        let updated = next().await;
+        assert!(updated.geometry.pins.is_empty());
+        assert_ne!(updated.jpeg, second.jpeg);
+    }
+
     #[tokio::test]
     #[ignore = "requires Chrome"]
     async fn chrome_embedded_session() {
@@ -154,13 +300,26 @@ mod tests {
         let url = super::super::super::resolve(&root, "index.html").unwrap();
         let (mut page, _chrome, _profile) = launch(root, url).await.unwrap();
         page.navigate(Viewport::Desktop).await.unwrap();
-        let (jpeg, selector) = interact(&mut page, Input::Inspect(0.5, 0.5)).await.unwrap();
-        assert_eq!(selector.as_deref(), Some("#who"));
+        let selector = interact(&mut page, Input::Inspect(0.5, 0.5)).await.unwrap();
+        assert_eq!(selector, Some(("#who".into(), Some(1))));
+        let geometry = locate(
+            &mut page,
+            &Overlay {
+                hover: Some((0.5, 0.5)),
+                pins: vec![(1, "#who".into()), (2, "[".into())],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(geometry.hover.is_some());
+        assert_eq!(geometry.pins.len(), 1);
+        let jpeg = page.frame().await.unwrap();
         assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), 1280);
         interact(&mut page, Input::Click(0.5, 0.5)).await.unwrap();
-        interact(&mut page, Input::Type("Demo".into()))
+        interact(&mut page, Input::Type("Demo!".into()))
             .await
             .unwrap();
+        interact(&mut page, Input::Backspace).await.unwrap();
         assert_eq!(
             page.evaluate("document.querySelector('#who').value")
                 .await
