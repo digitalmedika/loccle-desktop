@@ -879,6 +879,8 @@ impl Desktop {
             cx.notify();
         } else if self.settings.is_some() {
             self.close_settings(window, cx);
+        } else {
+            self.cancel_inspect(cx);
         }
     }
 
@@ -932,7 +934,7 @@ impl Desktop {
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats[self.active].draft = self.input.read(cx).value().to_string();
         self.active = index;
-        self.qa = None;
+        self.close_browser_workspace(cx);
         self.agent_frame = None;
         self.preview = None;
         self.playing_motion = None;
@@ -1092,7 +1094,7 @@ impl Desktop {
                             cx.notify();
                             return;
                         }
-                        this.qa = None;
+                        this.close_browser_workspace(cx);
                         for chat in &mut this.chats {
                             if chat.project.as_ref() == Some(&previous) {
                                 chat.project = Some(root.clone());
@@ -1523,13 +1525,18 @@ impl Desktop {
                             Update::OpenPreview(target) => {
                                 if show_qa && let Some(panel) = this.qa.as_ref().filter(|p| !p.running()) {
                                     panel.set_target(target, window, cx);
-                                    this.start_preview(false,cx);
+                                    this.open_preview_target(window,cx);
                                 }
                                 return;
                             }
                             Update::ReviewFrame(label, bytes) => {
                                 if show_qa {
-                                    this.agent_frame = Some((label,qa::jpeg(bytes)));
+                                    this.agent_frame = Some((label, qa::jpeg(bytes)));
+                                    if let Some(panel) = &mut this.qa
+                                        && !panel.has_active_page()
+                                    {
+                                        panel.show_checks();
+                                    }
                                 }
                             }
                             Update::Text(s) => {
@@ -1563,6 +1570,9 @@ impl Desktop {
                             Update::Image(output) => {
                                 if this.active == id && output.file().qa.is_some() {
                                     this.agent_frame = None;
+                                    if let Some(panel) = &mut this.qa {
+                                        panel.on_qa_capture(output.file().id());
+                                    }
                                 }
                                 if this.run.as_ref().is_some_and(|run| run.stop.is_some()) {
                                     if this.active == id && chat.skill != Skill::Coding {
@@ -2484,7 +2494,7 @@ impl Desktop {
                         .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.chats[view.active].skill = skill;
-                            view.qa = None;
+                            view.close_browser_workspace(cx);
                             view.skill_menu_open = false;
                             view.error = None;
                             view.input.update(cx, |state, cx| state.focus(window, cx));
@@ -3409,13 +3419,25 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.narrow_window = window.viewport_size().width < px(if self.qa.is_some() {1240.} else {760.});
+        self.narrow_window =
+            window.viewport_size().width < px(if self.qa.is_some() { 1240. } else { 760. });
         let docked_sidebar = !self.narrow_window && self.sidebar_visible;
         let overlay_sidebar = self.narrow_window && self.compact_drawer_open;
         let pending_delete = self
             .pending_delete_chat
             .filter(|&idx| idx < self.chats.len());
 
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(panel) = &self.qa {
+            panel.block_native(
+                self.settings.is_some()
+                    || overlay_sidebar
+                    || pending_delete.is_some()
+                    || self.model_menu_open
+                    || self.skill_menu_open
+                    || self.coding_mode_menu_open,
+            );
+        }
         if let Some(form) = &self.settings {
             let root = div()
                 .relative()
@@ -3683,22 +3705,52 @@ impl Render for Desktop {
                                             .child(title),
                                     ),
                             )
-                            .when_some(chat.project.clone().filter(|_| chat.skill == Skill::Coding), |bar, root| {
-                                bar.child(Button::new("qa-panel").ghost().label("Visual QA")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.qa = if this.qa.is_some() { None } else { Some(qa::Panel::new(window,cx)) };
-                                        cx.notify();
-                                    }))).child(Button::new("design-review").ghost().label("Web Preview")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let result = this.storage.as_ref()
-                                            .ok_or_else(|| std::io::Error::other("Workspace tidak tersedia"))
-                                            .and_then(|storage| crate::design_review::open(&storage.design_review(), &root, "index.html"));
-                                        if let Err(error) = result {
-                                            this.error = Some(format!("Gagal membuka pratinjau: {error}"));
-                                            cx.notify();
-                                        }
-                                    })))
-                            }),
+                            .when(
+                                chat.project.is_some() && chat.skill == Skill::Coding,
+                                |bar| {
+                                    let open = self.qa.is_some();
+                                    let checking = self.agent_frame.is_some();
+                                    bar.child(
+                                        row()
+                                            .id("browser-workspace-toggle")
+                                            .cursor_pointer()
+                                            .gap_1p5()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if open {
+                                                rgb(ACCENT)
+                                            } else {
+                                                rgb(LINE)
+                                            })
+                                            .bg(if open { rgb(PALE) } else { rgb(0xffffff) })
+                                            .hover(|s| {
+                                                s.bg(if open { rgb(PALE) } else { rgb(0xf6f6fa) })
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if open { rgb(ACCENT) } else { rgb(INK) })
+                                            .child(icon(
+                                                "globe",
+                                                if open { ACCENT } else { MUTED },
+                                                14.,
+                                            ))
+                                            .child("Browser")
+                                            .when(!open && checking, |el| {
+                                                el.child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(rgb(ACCENT)),
+                                                )
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_browser_workspace(window, cx);
+                                            })),
+                                    )
+                                },
+                            ),
                     )
                     .when_some(
                         chat.project.clone().filter(|path| !path.is_dir()),
@@ -3727,7 +3779,9 @@ impl Render for Desktop {
                     .child(body)
                     .child(self.composer(cx)),
             )
-            .when_some(self.qa.as_ref(), |el,panel| el.child(self.qa_panel(panel,window,cx)))
+            .when_some(self.qa.as_ref(), |el, panel| {
+                el.child(self.qa_panel(panel, window, cx))
+            })
             .when(overlay_sidebar, |el| {
                 el.child(
                     div()

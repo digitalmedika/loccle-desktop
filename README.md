@@ -223,26 +223,42 @@ before writing, and run approved verification commands.
 - In a **Project**, Coding registers workspace-scoped SDK tools (`read_files`,
   `search_codebase`, `apply_patch`, and `run_commands`). File reads and edits
   enforce `PathScope::WorkspaceOnly`.
-- **Visual QA** opens a right panel (overlay in narrow windows). The agent's
-  `open_web_preview` requests use this panel when Chrome is installed, without
-  replacing a running preview. **Web Preview** still opens an external browser.
-  Enter a project HTML path or loopback URL, choose **Desktop** or **Mobile**,
-  click a field and type text, use Backspace, or use **Insert**. Chrome snapshots
-  update after input and periodically while idle (150 ms between captures).
-  **Auto reload** is off by default. Turning it on reloads the page after agent
-  frontend patches and may reset form data. Choose a device to start a fresh profile.
-  **Mark element** highlights the element under the pointer. Click to record a
-  selector. Unique literal IDs in static HTML may show an estimated source line.
-  Numbered pins track matching selectors for the initial target and device as
-  you scroll. Selectors may change after edits. Notes persist per chat.
-  **Draft fix** and **Fix all notes · prepare draft** prepare a message for review,
-  requesting a follow-up check if visual review is enabled. Neither auto-sends.
-  Manual preview frames are local only. Use trusted pages and test data.
-- Agent checks show temporary frames before selector steps and save the final
-  capture in chat. Drag across a capture to compare it with the previous one
-  for the same target, dimensions and actions. **Failed** indicates overflow,
-  broken images or JS/console errors; **Warning** indicates blocked requests or
-  incomplete actions. **Passed** covers only these checks, not design quality.
+- **Browser** opens a unified Browser Workspace right panel (overlay in narrow
+  windows, resizable via the left divider in wide windows) with up to eight tabs.
+  Enter a loopback dev server URL (e.g. `localhost:5173`) or a project HTML path
+  (e.g. `index.html`) and press Enter — the workspace automatically selects the
+  right engine under the hood with no mode switching:
+  - Loopback servers use embedded WKWebView on macOS and WebView2 on Windows
+    (with automatic fallback to Chrome if native WebView is unavailable, and
+    Chrome on Linux). Navigation stays on the chosen origin; this does not
+    isolate network requests by page scripts. Tabs display page titles and
+    declared same-origin or inline favicons when available, and debug builds
+    offer **DevTools** on native tabs.
+  - Project HTML files open in an isolated headless Chrome preview inside the
+    same tab and viewport. Click to interact, scroll with the mouse wheel or
+    PageUp/PageDown, and type or paste directly. Snapshots update after input
+    and periodically while idle (150 ms between captures).
+  - **Desktop**, **Tablet** (768px), and **Mobile** (390px) switch viewport size
+    across both engines (logical width framing on native tabs; emulated viewport
+    dimensions on Chrome tabs).
+  - **Auto ↻** (off by default) reloads the active tab after agent frontend
+    patches and may reset form data.
+  - **Inspect** highlights elements under the pointer across both engines
+    (showing size, colors, font and spacing on native tabs, and likely source
+    line for unique literal IDs in static HTML). Clicking an element opens the
+    **Notes** drawer with numbered pins on the page; **Draft fix** and
+    **Draft all fixes** prepare a review message in chat without auto-sending.
+    Notes persist per chat.
+  - **Checks** displays live and saved agent visual checks without disrupting
+    open browser tabs. Drag across a capture to compare Before / After with the
+    previous capture for the same target, dimensions and actions. **Failed**
+    indicates overflow, broken images or JS/console errors; **Warning**
+    indicates blocked requests or incomplete actions. **Passed** covers only
+    these checks, not design quality.
+  - **↗** opens the current local URL or static HTML in the default external
+    browser (which may use a different signed-in account). Agent
+    `open_web_preview` requests open in this workspace without replacing a
+    running preview. Use trusted apps and test data.
 - Ask for visual verification anywhere in a project Coding message, in any language
   the model understands. For example: `Coba lihat tampilan index.html di HP, apakah teksnya terpotong?`
   The model interprets intent, not keywords. It must quote the current request

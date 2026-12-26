@@ -430,7 +430,10 @@ fn run(
                 }
                 if let Some(store) = job.visual_review {
                     crate::design_review::visual::configure(
-                        &mut config, root.clone(), &prompt, Some((store, tx.clone())),
+                        &mut config,
+                        root.clone(),
+                        &prompt,
+                        Some((store, tx.clone())),
                     );
                 }
             }
@@ -606,7 +609,7 @@ fn run(
                 "search_codebase" => "Searching codebase…",
                 "apply_patch" => "Applying patch…",
                 "run_commands" => "Running command…",
-                "open_web_preview" => "Opening Web Preview…",
+                "open_web_preview" => "Opening Browser…",
                 "verify_web_design" => "Checking web design in Chrome…",
                 "browser_action" => crate::browser::progress_label(&tool_call.input),
                 "edit_image" => "Editing image…",

@@ -7,6 +7,8 @@ pub enum Input {
     Scroll(i32),
     Type(String),
     Backspace,
+    Enter,
+    Tab,
     Reload,
     Refresh,
 }
@@ -38,7 +40,7 @@ pub struct Session {
 pub fn start(
     root: PathBuf,
     target: &str,
-    mobile: bool,
+    viewport: Viewport,
 ) -> Result<(Session, Receiver<Result<Frame>>)> {
     let root = root.canonicalize()?;
     let url = super::super::resolve(&root, target)?;
@@ -58,7 +60,7 @@ pub fn start(
                     rt.block_on(async {
                         tokio::select! {
                             _ = stop.cancelled() => Ok(()),
-                            result = run(root,url,mobile,events,state,&frames) => result,
+                            result = run(root, url, viewport, events, state, &frames) => result,
                         }
                     })
                 });
@@ -79,22 +81,14 @@ pub fn start(
 async fn run(
     root: PathBuf,
     url: Url,
-    mobile: bool,
+    viewport: Viewport,
     events: Receiver<Input>,
     state: tokio::sync::watch::Receiver<Overlay>,
     frames: &Sender<Result<Frame>>,
 ) -> Result<()> {
     let timeout = crate::browser::default_timeout();
     let (mut page, _chrome, _profile) = tokio::time::timeout(timeout, launch(root, url)).await??;
-    tokio::time::timeout(
-        timeout,
-        page.navigate(if mobile {
-            Viewport::Mobile
-        } else {
-            Viewport::Desktop
-        }),
-    )
-    .await??;
+    tokio::time::timeout(timeout, page.navigate(viewport)).await??;
     let mut previous: Option<(Vec<u8>, Geometry)> = None;
     loop {
         let event = tokio::select! {
@@ -240,6 +234,20 @@ async fn interact(page: &mut Page, event: Input) -> Result<Option<(String, Optio
                 page.call("Input.dispatchKeyEvent", json!({"type":kind,"key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8})).await?;
             }
         }
+        Input::Enter => {
+            for kind in ["rawKeyDown", "keyUp"] {
+                page.call("Input.dispatchKeyEvent", json!({"type":kind,"key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"text":"\r"})).await?;
+            }
+        }
+        Input::Tab => {
+            for kind in ["rawKeyDown", "keyUp"] {
+                page.call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type":kind,"key":"Tab","code":"Tab","windowsVirtualKeyCode":9}),
+                )
+                .await?;
+            }
+        }
         Input::Reload => {
             page.call("Page.reload", json!({"ignoreCache":true}))
                 .await?;
@@ -269,7 +277,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("index.html");
         std::fs::write(&path,"<!doctype html><body style='height:2000px'><div id='item' style='margin-top:500px'>Test</div>").unwrap();
-        let (session, frames) = start(tmp.path().to_owned(), "index.html", false).unwrap();
+        let (session, frames) =
+            start(tmp.path().to_owned(), "index.html", Viewport::Desktop).unwrap();
         session
             .overlay
             .send_modify(|state| state.pins.push((1, "#item".into())));

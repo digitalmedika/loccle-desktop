@@ -18,7 +18,7 @@ pub fn open(page: &Path, root: &Path, target: &str) -> io::Result<()> {
 }
 
 // The runtime supplies a canonical workspace root. Never pass raw model input to the browser.
-fn resolve(root: &Path, target: &str) -> Result<Url, String> {
+pub(crate) fn resolve(root: &Path, target: &str) -> Result<Url, String> {
     if let Ok(url) = Url::parse(target) {
         if matches!(url.scheme(), "http" | "https")
             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
@@ -71,7 +71,8 @@ pub fn configure(
         serde_json::json!({"type":"object", "properties":{"target":{"type":"string"}}, "required":["target"], "additionalProperties":false}),
         move |input: Preview, _| {
             let result = resolve(&root, &input.target).and_then(|url| {
-                if crate::browser::detect_chrome().is_ok() {
+                if (cfg!(any(target_os = "macos", target_os = "windows")) && url.scheme() != "file")
+                    || crate::browser::detect_chrome().is_ok() {
                     return updates.try_send(crate::runtime::Update::OpenPreview(input.target))
                         .map_err(|_| "Preview panel unavailable".to_string());
                 }

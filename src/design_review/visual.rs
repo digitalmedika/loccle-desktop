@@ -62,9 +62,10 @@ enum Action {
     Select,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Viewport {
+pub(crate) enum Viewport {
+    #[default]
     Desktop,
     Tablet,
     Mobile,
@@ -467,7 +468,11 @@ mod tests {
 
     #[test]
     fn visual_request_is_grounded_in_current_message() {
-        for quote in ["cek tampilannya di HP", "inspect the layout", "画面を確認して"] {
+        for quote in [
+            "cek tampilannya di HP",
+            "inspect the layout",
+            "画面を確認して",
+        ] {
             assert!(matches_request(&format!("index.html: {quote}?"), quote));
             assert!(!matches_request("Edit CSS", quote));
         }
