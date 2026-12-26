@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="id">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Loccle · Web Preview</title>
@@ -28,47 +28,47 @@
 <header>
   <strong>Loccle</strong>
   <form id="navigate">
-    <input id="address" aria-label="Alamat halaman" required placeholder="index.html atau http://localhost:5173">
-    <button type="submit">Buka / muat ulang</button>
+    <input id="address" aria-label="Page address" required placeholder="index.html or http://localhost:5173">
+    <button type="submit">Open / Reload</button>
   </form>
-  <select id="width" aria-label="Lebar tampilan">
-    <option value="">Otomatis</option><option value="390">Ponsel · 390</option>
+  <select id="width" aria-label="Preview width">
+    <option value="">Auto</option><option value="390">Mobile · 390</option>
     <option value="768">Tablet · 768</option><option value="1440">Desktop · 1440</option>
   </select>
-  <button id="mark" aria-pressed="false" disabled>Tandai desain</button>
+  <button id="mark" aria-pressed="false" disabled>Annotate</button>
 </header>
 <main>
   <div id="stage">
-    <iframe title="Pratinjau situs" sandbox="allow-forms allow-scripts" referrerpolicy="no-referrer"></iframe>
+    <iframe title="Website preview" sandbox="allow-forms allow-scripts" referrerpolicy="no-referrer"></iframe>
     <div id="layer" hidden></div>
   </div>
 </main>
 <footer>
   <small id="hint" role="status"></small>
-  <button id="copy" disabled>Salin catatan</button>
+  <button id="copy" disabled>Copy notes</button>
 </footer>
-<section id="notes" aria-label="Catatan desain"></section>
+<section id="notes" aria-label="Design notes"></section>
 <script>
   const $ = id => document.getElementById(id);
   const frame = document.querySelector('iframe');
   const params = new URLSearchParams(location.hash.slice(1));
   const root = new URL(params.get('root') || location.hash.slice(1));
-  const interaction = 'Gunakan data uji. Formulir bisa mengirim data nyata. Jika halaman kosong, coba server lokal atau periksa izin iframe.';
-  const marking = 'Klik bagian yang perlu diperbaiki. Pin mengikuti posisi layar, bukan elemen. Sebutkan bagian atau posisi gulir dalam catatan.';
+  const interaction = 'Use test data. Forms can submit real data. If the preview is blank, try a local server or check iframe permissions.';
+  const marking = 'Click an area to add a note. Pins stay fixed on the screen, not on page elements. Include the section or scroll position in your note.';
   let key, notes = [];
 
   function target(value) {
     const url = new URL(value.trim(), root);
     if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
     if (root.protocol === 'file:' && url.href.startsWith(root.href) && /\.html?$/i.test(url.pathname)) return url;
-    throw new Error('Pilih HTML dalam proyek atau URL HTTP(S).');
+    throw new Error('Choose a project HTML file or an HTTP(S) URL.');
   }
 
   function mode(active) {
     $('layer').hidden = !active;
     frame.inert = active;
     $('mark').setAttribute('aria-pressed', String(active));
-    $('mark').textContent = active ? 'Kembali berinteraksi' : 'Tandai desain';
+    $('mark').textContent = active ? 'Resume interaction' : 'Annotate';
     $('hint').textContent = active ? marking : interaction;
     render();
   }
@@ -86,7 +86,7 @@
       const label = document.createElement('span');
       label.textContent = describe(note, i);
       const remove = document.createElement('button');
-      remove.textContent = 'Hapus';
+      remove.textContent = 'Delete';
       remove.onclick = () => { notes.splice(i, 1); save(); };
       row.append(label, remove);
       $('notes').append(row);
@@ -99,7 +99,7 @@
       pin.style.top = `clamp(16px, ${note.y}px, 100% - 16px)`;
       pin.onclick = event => {
         event.stopPropagation();
-        const text = prompt('Edit catatan', note.text)?.trim();
+        const text = prompt('Edit note', note.text)?.trim();
         if (text) { note.text = text; save(); }
       };
       $('layer').append(pin);
@@ -109,13 +109,13 @@
   function save() {
     render();
     try { localStorage.setItem(key, JSON.stringify(notes)); }
-    catch { $('hint').textContent = 'Penyimpanan browser tidak tersedia. Salin catatan sebelum keluar.'; }
+    catch { $('hint').textContent = 'Browser storage is unavailable. Copy your notes before leaving.'; }
   }
 
   function navigate() {
     let url;
     try { url = target($('address').value); }
-    catch { $('hint').textContent = 'Masukkan file HTML dalam proyek atau URL HTTP(S).'; return; }
+    catch { $('hint').textContent = 'Enter a project HTML file path or an HTTP(S) URL.'; return; }
     key = JSON.stringify([root.href, url.href]);
     notes = [];
     try { notes = JSON.parse(localStorage.getItem(key)) || []; } catch {}
@@ -129,16 +129,16 @@
   new ResizeObserver(render).observe(frame);
   $('mark').onclick = () => mode($('layer').hidden);
   $('layer').onclick = event => {
-    const text = prompt('Bagian mana yang perlu diperbaiki?')?.trim();
+    const text = prompt('What needs to change here?')?.trim();
     if (!text) return;
     notes.push({x:event.offsetX, y:event.offsetY, w:frame.clientWidth, h:frame.clientHeight, text});
     save();
   };
   $('copy').onclick = async () => {
     const page = new URL(frame.src);
-    const text = [`Catatan desain: ${page.pathname}`, ...notes.map(describe)].join('\n');
-    try { await navigator.clipboard.writeText(text); $('hint').textContent = 'Catatan disalin. Tempel ke chat Loccle.'; }
-    catch { prompt('Salin catatan', text); }
+    const text = [`Design notes: ${page.pathname}`, ...notes.map(describe)].join('\n');
+    try { await navigator.clipboard.writeText(text); $('hint').textContent = 'Notes copied. Paste them into Loccle chat.'; }
+    catch { prompt('Copy notes', text); }
   };
   $('address').value = params.get('target') || 'index.html';
   navigate();
