@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -5,6 +6,33 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::time::sleep;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use url::Url;
+
+pub mod session;
+
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+pub struct Report {
+    pub target: String,
+    pub scenario: String,
+    pub overflow: u64,
+    pub broken: u64,
+    pub errors: usize,
+    pub blocked: usize,
+    pub incomplete: bool,
+}
+
+impl Report {
+    pub fn status(&self) -> &'static str {
+        if self.errors > 0 || self.overflow > 0 || self.broken > 0 {
+            "Failed"
+        } else if self.incomplete || self.blocked > 0 {
+            "Warning"
+        } else {
+            "Passed"
+        }
+    }
+}
+
+type Feed = async_channel::Sender<crate::runtime::Update>;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -41,7 +69,7 @@ enum Viewport {
     Mobile,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Interaction {
     None,
@@ -89,15 +117,17 @@ pub fn configure(
                     return Err("Use up to eight short CSS selectors".to_string());
                 }
                 let url = super::resolve(&root, &review.target)?;
-                let mut output = tokio::select! {
+                let feed = evidence.as_ref().map(|(_,tx)| tx.clone());
+                let (mut output, report) = tokio::select! {
                     _ = ctx.cancelled() => Err("Visual review cancelled".to_string()),
-                    result = capture(root, url, review) => result.map_err(|e| e.to_string()),
+                    result = capture(root, url, review, feed) => result.map_err(|e| e.to_string()),
                 }?;
                 if let Some((store, tx)) = evidence {
                     use base64::Engine as _;
                     let bytes = base64::engine::general_purpose::STANDARD.decode(output[1]["data"].as_str().unwrap_or_default());
                     let saved = tokio::task::spawn_blocking(move || {
                         let mut file = store.import_clipboard(bytes.ok()?).ok()?;
+                        file.qa = Some(report);
                         file.name = format!("Pratinjau {}x{}.png", file.width, file.height);
                         let image = crate::artifacts::PendingImage::new(store, file);
                         tx.try_send(crate::runtime::Update::Image(image)).ok()
@@ -194,8 +224,8 @@ impl Page {
         Ok(response["result"]["value"].clone())
     }
 
-    async fn inspect(&mut self, review: Review) -> Result<Value> {
-        let (width, height) = match review.viewport {
+    async fn navigate(&mut self, viewport: Viewport) -> Result<(u32, u32)> {
+        let (width, height) = match viewport {
             Viewport::Desktop => (1280, 800),
             Viewport::Tablet => (768, 1024),
             Viewport::Mobile => (390, 844),
@@ -231,6 +261,35 @@ impl Page {
         // Keep processing Fetch events while the app renders and loads assets.
         self.evaluate("new Promise(resolve => setTimeout(resolve, 350))")
             .await?;
+        Ok((width, height))
+    }
+
+    async fn screenshot(&mut self) -> Result<String> {
+        let shot = self
+            .call(
+                "Page.captureScreenshot",
+                json!({"format":"jpeg","quality":85}),
+            )
+            .await?;
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let current = Url::parse(
+            tree["frameTree"]["frame"]["url"]
+                .as_str()
+                .ok_or("Missing frame")?,
+        )?;
+        if !allowed(&self.root, &self.url, &current) {
+            return Err("Unexpected preview origin".into());
+        }
+        Ok(shot["data"].as_str().ok_or("No screenshot")?.to_owned())
+    }
+
+    async fn frame(&mut self) -> Result<Vec<u8>> {
+        Ok(base64::engine::general_purpose::STANDARD.decode(self.screenshot().await?)?)
+    }
+
+    async fn inspect(&mut self, review: Review, feed: Option<Feed>) -> Result<(Value, Report)> {
+        let (width, height) = self.navigate(review.viewport).await?;
+        let scenario = json!([review.interaction, review.steps]).to_string();
         let action = match review.interaction {
             Interaction::None => "none",
             Interaction::Scroll => {
@@ -250,7 +309,19 @@ impl Page {
             }
         };
         let mut outcomes = Vec::new();
-        for step in review.steps {
+        for (index, step) in review.steps.iter().enumerate() {
+            if let Some(tx) = &feed {
+                let label = format!(
+                    "{width}×{height} · Step {}/{} · {}",
+                    index + 1,
+                    review.steps.len(),
+                    step.selector
+                );
+                let _ = tx.try_send(crate::runtime::Update::ReviewFrame(
+                    label,
+                    self.frame().await?,
+                ));
+            }
             let expression = format!(
                 "({})({})",
                 include_str!("step.js"),
@@ -275,30 +346,39 @@ impl Page {
             brokenImages:[...document.images].filter(i=>i.complete && !i.naturalWidth).length})"#,
             )
             .await?;
-        let shot = self
-            .call(
-                "Page.captureScreenshot",
-                json!({"format":"jpeg","quality":85}),
-            )
-            .await?;
-        let tree = self.call("Page.getFrameTree", json!({})).await?;
-        let current = Url::parse(
-            tree["frameTree"]["frame"]["url"]
-                .as_str()
-                .ok_or("Missing frame")?,
-        )?;
-        if !allowed(&self.root, &self.url, &current) {
-            return Err("Unexpected preview origin".into());
-        }
-        let data = shot["data"].as_str().ok_or("No screenshot")?;
-        Ok(json!([
-            {"type":"text","text":format!("{width}x{height}; {action}; steps: {}; blocked requests: {}; JS exceptions: {}; console errors: {}; layout: {metrics}",json!(outcomes),self.blocked,self.exceptions,self.console_errors)},
-            {"type":"image","mediaType":"image/jpeg","data":data}
-        ]))
+        let data = self.screenshot().await?;
+        let report = Report {
+            target: review.target,
+            scenario,
+            overflow: metrics["overflowPx"]
+                .as_u64()
+                .ok_or("Missing overflow metric")?,
+            broken: metrics["brokenImages"]
+                .as_u64()
+                .ok_or("Missing image metric")?,
+            errors: self.exceptions + self.console_errors,
+            blocked: self.blocked,
+            incomplete: outcomes.iter().any(|o| o != "dispatched")
+                || match review.interaction {
+                    Interaction::Fill => metrics["dummyVisible"] != true,
+                    Interaction::Scroll => metrics["scrollY"] == 0,
+                    Interaction::None => false,
+                },
+        };
+        Ok((
+            json!([
+                {"type":"text","text":format!("{width}x{height}; {action}; steps: {}; blocked requests: {}; JS exceptions: {}; console errors: {}; layout: {metrics}",json!(outcomes),self.blocked,self.exceptions,self.console_errors)},
+                {"type":"image","mediaType":"image/jpeg","data":data}
+            ]),
+            report,
+        ))
     }
 }
 
-async fn capture(root: PathBuf, url: Url, review: Review) -> Result<Value> {
+async fn launch(
+    root: PathBuf,
+    url: Url,
+) -> Result<(Page, tokio::process::Child, tempfile::TempDir)> {
     let profile = tempfile::tempdir()?;
     let mut chrome = tokio::process::Command::new(crate::browser::detect_chrome()?)
         .arg(format!("--user-data-dir={}", profile.path().display()))
@@ -344,7 +424,7 @@ async fn capture(root: PathBuf, url: Url, review: Review) -> Result<Value> {
     let (ws, _) =
         tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/devtools/page/{id}"))
             .await?;
-    let result = Page {
+    let page = Page {
         ws,
         root,
         url,
@@ -352,9 +432,18 @@ async fn capture(root: PathBuf, url: Url, review: Review) -> Result<Value> {
         blocked: 0,
         exceptions: 0,
         console_errors: 0,
-    }
-    .inspect(review)
-    .await;
+    };
+    Ok((page, chrome, profile))
+}
+
+async fn capture(
+    root: PathBuf,
+    url: Url,
+    review: Review,
+    feed: Option<Feed>,
+) -> Result<(Value, Report)> {
+    let (mut page, mut chrome, _profile) = launch(root, url).await?;
+    let result = page.inspect(review, feed).await;
     let _ = chrome.kill().await;
     result
 }
@@ -362,6 +451,30 @@ async fn capture(root: PathBuf, url: Url, review: Review) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_status_and_saved_evidence() {
+        let mut report = Report {
+            target: "index.html".into(),
+            scenario: "[\"none\",[]]".into(),
+            overflow: 0,
+            broken: 0,
+            errors: 0,
+            blocked: 0,
+            incomplete: false,
+        };
+        assert_eq!(report.status(), "Passed");
+        report.incomplete = true;
+        assert_eq!(report.status(), "Warning");
+        report.incomplete = false;
+        report.blocked = 1;
+        assert_eq!(report.status(), "Warning");
+        report.errors = 1;
+        let saved = serde_json::to_string(&report).unwrap();
+        let restored: Report = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.status(), "Failed");
+        assert_eq!(restored.scenario, report.scenario);
+    }
 
     #[tokio::test]
     #[ignore = "Uses Chrome and sends a synthetic screenshot to the configured provider"]
@@ -392,7 +505,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(rx.try_recv(), Ok(crate::runtime::Update::Image(_))),
+            matches!(rx.try_recv(), Ok(crate::runtime::Update::ReviewFrame(_, _)))
+                && matches!(rx.try_recv(), Ok(crate::runtime::Update::Image(_))),
             "No Chrome evidence"
         );
         assert!(
@@ -442,11 +556,14 @@ mod tests {
         }))
         .unwrap();
         let url = super::super::resolve(&root, &review.target).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(15), capture(root, url, review))
-            .await
-            .unwrap()
-            .unwrap();
+        let (result, report) =
+            tokio::time::timeout(Duration::from_secs(15), capture(root, url, review, None))
+                .await
+                .unwrap()
+                .unwrap();
         let text = result[0]["text"].as_str().unwrap();
+        assert_eq!(report.status(), "Failed");
+        assert!(report.incomplete);
         assert_eq!(text.matches("dispatched").count(), 5, "{text}");
         assert!(text.contains("unsupported click"), "{text}");
         assert!(
@@ -475,14 +592,16 @@ mod tests {
             interaction: Interaction::None,
             steps: vec![],
         };
-        let result = tokio::time::timeout(
+        let (result, report) = tokio::time::timeout(
             Duration::from_secs(15),
-            capture(PathBuf::new(), url, review),
+            capture(PathBuf::new(), url, review, None),
         )
         .await
         .unwrap()
         .unwrap();
         let text = result[0]["text"].as_str().unwrap();
+        assert_eq!(report.overflow, 220);
+        assert_eq!(report.broken, 1);
         assert!(text.contains("\"overflowPx\":220"), "{text}");
         assert!(text.contains("\"brokenImages\":1"), "{text}");
         assert!(text.contains("blocked requests: 1"), "{text}");
@@ -516,9 +635,9 @@ mod tests {
                 interaction,
                 steps: vec![],
             };
-            let result = tokio::time::timeout(
+            let (result, _) = tokio::time::timeout(
                 Duration::from_secs(15),
-                capture(root.clone(), url.clone(), review),
+                capture(root.clone(), url.clone(), review, None),
             )
             .await
             .unwrap()

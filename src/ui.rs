@@ -6,6 +6,7 @@ mod login;
 mod motion;
 mod office;
 mod presentation;
+mod qa;
 
 pub use login::Startup;
 
@@ -420,6 +421,8 @@ struct Chat {
     #[serde(default)]
     visual_review: bool,
     #[serde(default)]
+    design_notes: Vec<String>,
+    #[serde(default)]
     browser_headless: bool,
     #[serde(default)]
     browser_auto_approve: bool,
@@ -608,6 +611,8 @@ pub struct Desktop {
     importing: Option<usize>,
     exporting: bool,
     preview: Option<uuid::Uuid>,
+    qa: Option<qa::Panel>,
+    agent_frame: Option<(String, std::sync::Arc<Image>)>,
     playing_motion: Option<uuid::Uuid>,
     deck_slide: HashMap<uuid::Uuid, usize>,
     expanded_activity: HashSet<usize>,
@@ -762,6 +767,8 @@ impl Desktop {
             importing: None,
             exporting: false,
             preview: None,
+            qa: None,
+            agent_frame: None,
             playing_motion: None,
             deck_slide: HashMap::new(),
             expanded_activity: HashSet::new(),
@@ -927,6 +934,8 @@ impl Desktop {
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.chats[self.active].draft = self.input.read(cx).value().to_string();
         self.active = index;
+        self.qa = None;
+        self.agent_frame = None;
         self.preview = None;
         self.playing_motion = None;
         self.expanded_activity.clear();
@@ -1013,6 +1022,8 @@ impl Desktop {
             self.playing_motion = None;
         }
         if active_changed {
+            self.qa = None;
+            self.agent_frame = None;
             self.preview = None;
             self.playing_motion = None;
             self.expanded_activity.clear();
@@ -1083,6 +1094,7 @@ impl Desktop {
                             cx.notify();
                             return;
                         }
+                        this.qa = None;
                         for chat in &mut this.chats {
                             if chat.project.as_ref() == Some(&previous) {
                                 chat.project = Some(root.clone());
@@ -1482,7 +1494,8 @@ impl Desktop {
             input.focus(window, cx);
         });
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut offered_qa = false;
             loop {
                 let event = events
                     .recv()
@@ -1499,10 +1512,28 @@ impl Desktop {
                 );
                 let done = matches!(&event, Update::Done(_) | Update::MediaDone(_) | Update::Stopped | Update::Error(_));
                 if this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
+                        let show_qa = this.active == id && this.run.as_ref().is_some_and(|r| r.stop.is_some());
+                        if show_qa && !offered_qa && (matches!(&event, Update::OpenPreview(_) | Update::ReviewFrame(..))
+                            || matches!(&event, Update::Image(image) if image.file().qa.is_some())) {
+                            this.qa.get_or_insert_with(|| qa::Panel::new(window,cx));
+                            offered_qa = true;
+                        }
                         let chat = &mut this.chats[id];
                         let turn = chat.turns.last_mut().unwrap();
                         match event {
+                            Update::OpenPreview(target) => {
+                                if show_qa && let Some(panel) = this.qa.as_ref().filter(|p| !p.running()) {
+                                    panel.set_target(target, window, cx);
+                                    this.start_preview(false,cx);
+                                }
+                                return;
+                            }
+                            Update::ReviewFrame(label, bytes) => {
+                                if show_qa {
+                                    this.agent_frame = Some((label,qa::jpeg(bytes)));
+                                }
+                            }
                             Update::Text(s) => {
                                 if !s.trim().is_empty()
                                     && let Some(run) = &mut this.run
@@ -1532,6 +1563,9 @@ impl Desktop {
                                 }
                             }
                             Update::Image(output) => {
+                                if this.active == id && output.file().qa.is_some() {
+                                    this.agent_frame = None;
+                                }
                                 if this.run.as_ref().is_some_and(|run| run.stop.is_some()) {
                                     if this.active == id && chat.skill != Skill::Coding {
                                         this.preview = Some(output.file().id());
@@ -1610,6 +1644,7 @@ impl Desktop {
                         }
                         chat.scroll.scroll_to_bottom();
                         if done {
+                            this.agent_frame = None;
                             this.run = None;
                             if this.provider.is_managed() && this.session.is_some() {
                                 this.refresh_billing_status(cx);
@@ -2447,6 +2482,7 @@ impl Desktop {
                         .when(selected, |el| el.child(icon("check", ACCENT, 14.)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.chats[view.active].skill = skill;
+                            view.qa = None;
                             view.skill_menu_open = false;
                             view.error = None;
                             view.input.update(cx, |state, cx| state.focus(window, cx));
@@ -3371,7 +3407,7 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.narrow_window = window.viewport_size().width < px(760.);
+        self.narrow_window = window.viewport_size().width < px(if self.qa.is_some() {1240.} else {760.});
         let docked_sidebar = !self.narrow_window && self.sidebar_visible;
         let overlay_sidebar = self.narrow_window && self.compact_drawer_open;
         let pending_delete = self
@@ -3655,7 +3691,11 @@ impl Render for Desktop {
                                             this.save(cx);
                                             cx.notify();
                                         })))
-                                }).child(Button::new("design-review").ghost().label("Pratinjau web")
+                                }).child(Button::new("qa-panel").ghost().label("Visual QA")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.qa = if this.qa.is_some() { None } else { Some(qa::Panel::new(window,cx)) };
+                                        cx.notify();
+                                    }))).child(Button::new("design-review").ghost().label("Pratinjau web")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let result = this.storage.as_ref()
                                             .ok_or_else(|| std::io::Error::other("Workspace tidak tersedia"))
@@ -3694,6 +3734,7 @@ impl Render for Desktop {
                     .child(body)
                     .child(self.composer(cx)),
             )
+            .when_some(self.qa.as_ref(), |el,panel| el.child(self.qa_panel(panel,window,cx)))
             .when(overlay_sidebar, |el| {
                 el.child(
                     div()

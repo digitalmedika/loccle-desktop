@@ -58,6 +58,8 @@ impl AgentModel for PreviewModel {
 
 #[derive(Debug)]
 pub enum Update {
+    OpenPreview(String),
+    ReviewFrame(String, Vec<u8>),
     Text(String),
     Done(Vec<AgentMessage>),
     Approval(Approval),
@@ -424,7 +426,7 @@ fn run(
             config.tool_policies = job.mode.tool_policies();
             if job.mode != CodingMode::Plan {
                 if let Some(page) = job.review_page {
-                    crate::design_review::configure(&mut config, root.clone(), page);
+                    crate::design_review::configure(&mut config, root.clone(), page, tx.clone());
                 }
                 if let Some(store) = job.visual_review {
                     crate::design_review::visual::configure(&mut config, root.clone(), Some((store, tx.clone())));

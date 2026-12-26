@@ -52,6 +52,7 @@ pub fn configure(
     config: &mut loccle::AgentConfig,
     root: std::path::PathBuf,
     page: std::path::PathBuf,
+    updates: async_channel::Sender<crate::runtime::Update>,
 ) {
     #[derive(serde::Deserialize)]
     struct Preview {
@@ -70,6 +71,10 @@ pub fn configure(
         serde_json::json!({"type":"object", "properties":{"target":{"type":"string"}}, "required":["target"], "additionalProperties":false}),
         move |input: Preview, _| {
             let result = resolve(&root, &input.target).and_then(|url| {
+                if crate::browser::detect_chrome().is_ok() {
+                    return updates.try_send(crate::runtime::Update::OpenPreview(input.target))
+                        .map_err(|_| "Preview panel unavailable".to_string());
+                }
                 open(&page, &root, url.as_str()).map_err(|e| e.to_string())
             });
             async move { result.map(|_| serde_json::json!({"launch_requested":true})) }

@@ -22,6 +22,8 @@ pub struct ImageStore {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa: Option<crate::design_review::visual::Report>,
     id: Uuid,
     pub name: String,
     pub width: u32,
@@ -239,6 +241,7 @@ impl ImageStore {
         format: OutputFormat,
     ) -> Result<ImageFile, BoxError> {
         let file = ImageFile {
+            qa: None,
             id: Uuid::new_v4(),
             name,
             width: image.width(),

@@ -223,6 +223,22 @@ before writing, and run approved verification commands.
 - In a **Project**, Coding registers workspace-scoped SDK tools (`read_files`,
   `search_codebase`, `apply_patch`, and `run_commands`). File reads and edits
   enforce `PathScope::WorkspaceOnly`.
+- **Visual QA** opens a right panel (overlay in narrow windows). The agent's
+  `open_web_preview` requests use this panel when Chrome is installed, without
+  replacing a running preview. **Pratinjau web** still opens an external browser.
+  Enter a project HTML path or loopback URL, choose **Desktop** or **Mobile**,
+  click a field and use **Insert** for test text. These are Chrome snapshots
+  updated after interactions, not continuous video. **Refresh** captures the
+  current state; choose a device again to reload in a fresh profile.
+  **Mark element** records a CSS selector for the initial page target. Selectors
+  may change after edits. Notes persist per chat. **Fix all notes · prepare draft**
+  appends them to the composer for review; it does not send automatically.
+  Manual preview frames are local only. Use trusted pages and test data.
+- Agent checks show temporary frames before selector steps and save the final
+  capture in chat. Drag across a capture to compare it with the previous one
+  for the same target, dimensions and actions. **Failed** indicates overflow,
+  broken images or JS/console errors; **Warning** indicates blocked requests or
+  incomplete actions. **Passed** covers only these checks, not design quality.
 - For web UI tasks, enable **Send screenshots to AI** once per project chat
   to let the agent inspect desktop, tablet or mobile screenshots using
   `verify_web_design` outside PLAN. Requires Chrome/Chromium (`CHROME_PATH`)
