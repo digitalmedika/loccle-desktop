@@ -1,7 +1,9 @@
 use std::{io, path::Path};
 use url::Url;
 
+pub mod note;
 pub mod visual;
+pub use note::{DesignNote, deserialize_design_notes, format_notes_for_agent};
 
 pub fn open(page: &Path, root: &Path, target: &str) -> io::Result<()> {
     let mut url =

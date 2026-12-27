@@ -243,12 +243,14 @@ before writing, and run approved verification commands.
     dimensions on Chrome tabs).
   - **Auto ↻** (off by default) reloads the active tab after agent frontend
     patches and may reset form data.
-  - **Inspect** highlights elements under the pointer across both engines
-    (showing size, colors, font and spacing on native tabs, and likely source
-    line for unique literal IDs in static HTML). Clicking an element opens the
-    **Notes** drawer with numbered pins on the page; **Draft fix** and
-    **Draft all fixes** prepare a review message in chat without auto-sending.
-    Notes persist per chat.
+  - **Inspect** highlights elements under the pointer across both engines.
+    Clicking an element opens a floating note popup right next to it (Enter to
+    add, Esc to cancel). Saved notes place clickable numbered pins on the page
+    (click a pin to edit or delete; toggle visibility with **Pins**) and attach
+    compact visual note cards with cropped element snapshots directly above the
+    chat composer. Behind the scenes, semantic element context (route, tag,
+    role, text, classes, readable selector, nearby text) and cropped snapshots
+    are shared with the agent without cluttering chat bubbles.
   - **Checks** displays live and saved agent visual checks without disrupting
     open browser tabs. Drag across a capture to compare Before / After with the
     previous capture for the same target, dimensions and actions. **Failed**

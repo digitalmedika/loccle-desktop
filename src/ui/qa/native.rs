@@ -1,21 +1,114 @@
 use super::*;
+use crate::design_review::DesignNote;
+use serde::{Deserialize, Serialize};
 use url::Url;
 use wry::{
     WebView, WebViewBuilder,
     dpi::{LogicalPosition, LogicalSize},
 };
 
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateNotePayload {
+    pub pin_selector: String,
+    #[serde(default)]
+    pub selector: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub nearby_text: Option<String>,
+    #[serde(default)]
+    pub rect: Option<[f64; 4]>,
+    pub comment: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UpdateNotePayload {
+    pub id: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct PinPayload {
+    pub id: String,
+    pub number: usize,
+    pub css: String,
+    pub header: String,
+    pub comment: String,
+}
+
 pub(super) enum Event {
     Page(String, bool),
     Title(String),
     Icon(Vec<u8>),
-    Pick(String),
+    CreateNote(CreateNotePayload),
+    UpdateNote(UpdateNotePayload),
+    DeleteNote(uuid::Uuid),
+    CancelPick,
+}
+
+fn sanitize_opt(value: Option<String>, max: usize) -> Option<String> {
+    value
+        .map(|s| s.trim().chars().take(max).collect::<String>())
+        .filter(|s| !s.is_empty())
 }
 
 pub(super) fn ipc(message: &str) -> Option<Event> {
     use base64::Engine as _;
-    if valid_selector(message) {
-        return Some(Event::Pick(message.to_owned()));
+    if message == "pick:cancel" {
+        return Some(Event::CancelPick);
+    }
+    if let Some(raw) = message.strip_prefix("note:create:") {
+        if raw.len() > 12_000 {
+            return None;
+        }
+        let mut payload: CreateNotePayload = serde_json::from_str(raw).ok()?;
+        if !valid_selector(&payload.pin_selector) {
+            return None;
+        }
+        payload.comment = payload.comment.trim().chars().take(4000).collect();
+        if payload.comment.is_empty() {
+            return None;
+        }
+        payload.selector = payload.selector.trim().chars().take(300).collect();
+        payload.tag = payload.tag.trim().chars().take(40).collect();
+        payload.role = sanitize_opt(payload.role, 40);
+        payload.text = sanitize_opt(payload.text, 160);
+        payload.nearby_text = sanitize_opt(payload.nearby_text, 220);
+        payload.classes = payload
+            .classes
+            .into_iter()
+            .filter_map(|c| {
+                let c = c.trim();
+                (!c.is_empty() && c.len() <= 48).then(|| c.to_owned())
+            })
+            .take(8)
+            .collect();
+        payload.rect = payload
+            .rect
+            .filter(|r| r.iter().all(|v| v.is_finite() && *v >= 0.0) && r[2] > 0.0 && r[3] > 0.0);
+        return Some(Event::CreateNote(payload));
+    }
+    if let Some(raw) = message.strip_prefix("note:update:") {
+        if raw.len() > 6_000 {
+            return None;
+        }
+        let mut payload: UpdateNotePayload = serde_json::from_str(raw).ok()?;
+        uuid::Uuid::parse_str(&payload.id).ok()?;
+        payload.comment = payload.comment.trim().chars().take(4000).collect();
+        if payload.comment.is_empty() {
+            return None;
+        }
+        return Some(Event::UpdateNote(payload));
+    }
+    if let Some(raw) = message.strip_prefix("note:delete:") {
+        let id = uuid::Uuid::parse_str(raw.trim()).ok()?;
+        return Some(Event::DeleteNote(id));
     }
     let data = message.strip_prefix("icon:")?;
     if data.len() != 1368 {
@@ -27,26 +120,39 @@ pub(super) fn ipc(message: &str) -> Option<Event> {
     (pixels.len() == 16 * 16 * 4).then_some(Event::Icon(pixels))
 }
 
-pub(super) fn pin_data(target: &str, notes: &[String]) -> Vec<(usize, String)> {
-    let Ok(mut url) = Url::parse(target) else {
-        return vec![];
-    };
+pub(super) fn clean_native_target(target: &str) -> Option<String> {
+    let mut url = Url::parse(target).ok()?;
     url.set_query(None);
     url.set_fragment(None);
-    let prefix = format!("{url} (native) · CSS ");
+    Some(url.to_string())
+}
+
+pub(super) fn pin_data(target: &str, notes: &[DesignNote]) -> Vec<PinPayload> {
+    let Some(clean) = clean_native_target(target) else {
+        return vec![];
+    };
     notes
         .iter()
         .enumerate()
         .filter_map(|(i, note)| {
-            let (css, _) = note.strip_prefix(&prefix)?.split_once(": ")?;
-            valid_selector(css).then(|| (i + 1, css.to_owned()))
+            if note.device != "native" || note.target != clean {
+                return None;
+            }
+            valid_selector(&note.pin_selector).then(|| PinPayload {
+                id: note.id.to_string(),
+                number: i + 1,
+                css: note.pin_selector.clone(),
+                header: note.display_element(),
+                comment: note.comment.clone(),
+            })
         })
         .take(100)
         .collect()
 }
 
 pub(super) fn valid_selector(css: &str) -> bool {
-    css.len() <= 1024
+    !css.is_empty()
+        && css.len() <= 1024
         && css.split(" > ").all(|part| {
             part.strip_prefix(":nth-child(")
                 .and_then(|s| s.strip_suffix(')'))
@@ -65,14 +171,104 @@ pub(super) fn permitted(origin: &Url, destination: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn capture_native_snapshot(
+    view: &WebView,
+    rect: [f64; 4],
+    viewport_size: Option<(f64, f64)>,
+) -> oneshot::Receiver<Option<Vec<u8>>> {
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_foundation::{NSDictionary, NSError};
+    use objc2_web_kit::WKSnapshotConfiguration;
+    use wry::WebViewExtMacOS as _;
+
+    let (tx, rx) = oneshot::channel();
+    let Some(mtm) = MainThreadMarker::new() else {
+        let _ = tx.send(None);
+        return rx;
+    };
+    let wk = view.webview();
+    let config = unsafe { WKSnapshotConfiguration::new(mtm) };
+    let [x, y, w, h] = rect;
+    let pad = 28.0_f64;
+    let mut left = (x - pad).max(0.0);
+    let mut top = (y - pad).max(0.0);
+    let mut right = x + w + pad;
+    let mut bottom = y + h + pad;
+    if let Some((vw, vh)) = viewport_size
+        && vw > 1.0
+        && vh > 1.0
+    {
+        right = right.min(vw);
+        bottom = bottom.min(vh);
+        if right - left < 120.0 {
+            let extra = (120.0 - (right - left)) / 2.0;
+            left = (left - extra).max(0.0);
+            right = (right + extra).min(vw);
+        }
+        if bottom - top < 64.0 {
+            let extra = (64.0 - (bottom - top)) / 2.0;
+            top = (top - extra).max(0.0);
+            bottom = (bottom + extra).min(vh);
+        }
+    }
+    let crop_w = (right - left).max(1.0);
+    let crop_h = (bottom - top).max(1.0);
+    unsafe {
+        config.setRect(CGRect::new(
+            CGPoint::new(left, top),
+            CGSize::new(crop_w, crop_h),
+        ));
+    }
+    let sender = std::sync::Mutex::new(Some(tx));
+    let handler = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+        let png = if error.is_null() && !image.is_null() {
+            unsafe {
+                let image = &*image;
+                image
+                    .TIFFRepresentation()
+                    .and_then(|tiff| NSBitmapImageRep::imageRepWithData(&tiff))
+                    .and_then(|rep| {
+                        let empty = NSDictionary::new();
+                        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty)
+                    })
+                    .map(|data| data.to_vec())
+            }
+        } else {
+            None
+        };
+        if let Some(tx) = sender.lock().unwrap().take() {
+            let _ = tx.send(png);
+        }
+    });
+    unsafe {
+        wk.takeSnapshotWithConfiguration_completionHandler(Some(&config), &handler);
+    }
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_native_snapshot(
+    _view: &WebView,
+    _rect: [f64; 4],
+    _viewport_size: Option<(f64, f64)>,
+) -> oneshot::Receiver<Option<Vec<u8>>> {
+    let (tx, rx) = oneshot::channel();
+    let _ = tx.send(None);
+    rx
+}
+
 impl Panel {
     pub(super) fn has_native(&self) -> bool {
         self.native.is_some()
     }
 
-    pub(super) fn native_pins(&self, notes: &[String]) {
+    pub(super) fn native_pins(&self, notes: &[DesignNote]) {
         let Some(view) = &self.native else { return };
-        let pins = if self.drawer == Drawer::Notes {
+        let pins = if self.show_pins {
             pin_data(&self.target, notes)
         } else {
             vec![]
@@ -144,16 +340,71 @@ impl Panel {
         self.error = view.evaluate_script(script).err().map(|e| e.to_string());
         if self.error.is_none() {
             self.mark = !self.mark;
-            self.selector = None;
-            self.line = None;
+            if self.mark {
+                let _ = view.focus();
+            } else {
+                self.release_native_focus();
+            }
         }
         true
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    pub(super) fn native_open_devtools(&self) {
+        use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
+        use objc2_foundation::{NSString, NSUserDefaults};
+        use wry::WebViewExtMacOS as _;
+
+        if let Some(view) = &self.native {
+            let defaults = NSUserDefaults::standardUserDefaults();
+            for key in [
+                "__WebInspectorPageGroupLevel1__.WebKit2InspectorStartsAttached",
+                "WebKit2InspectorStartsAttached",
+            ] {
+                defaults.setBool_forKey(false, &NSString::from_str(key));
+            }
+            let wk = view.webview();
+            unsafe {
+                let tool: Option<Retained<AnyObject>> = msg_send![&wk, _inspector];
+                if let Some(tool) = tool {
+                    let () = msg_send![&tool, show];
+                    let can_detach: bool = msg_send![&tool, respondsToSelector: sel!(detach)];
+                    if can_detach {
+                        let () = msg_send![&tool, detach];
+                    }
+                } else {
+                    view.open_devtools();
+                }
+            }
+            self.native_bounds.set(None);
+        }
+    }
+
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    pub(super) fn native_detach_devtools(&self) {
+        use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
+        use wry::WebViewExtMacOS as _;
+
+        if let Some(view) = &self.native {
+            let wk = view.webview();
+            unsafe {
+                let tool: Option<Retained<AnyObject>> = msg_send![&wk, _inspector];
+                if let Some(tool) = tool {
+                    let can_detach: bool = msg_send![&tool, respondsToSelector: sel!(detach)];
+                    if can_detach {
+                        let () = msg_send![&tool, detach];
+                    }
+                }
+            }
+            self.native_bounds.set(None);
+        }
+    }
+
+    #[cfg(all(debug_assertions, not(target_os = "macos")))]
     pub(super) fn native_open_devtools(&self) {
         if let Some(view) = &self.native {
             view.open_devtools();
+            self.native_bounds.set(None);
         }
     }
 
@@ -204,14 +455,12 @@ impl Desktop {
             }
             panel.target = target;
             panel.mark = false;
-            panel.selector = None;
-            panel.line = None;
             panel.error = None;
             cx.notify();
             return Ok(());
         }
         let origin = url.clone();
-        let (tx, rx) = async_channel::bounded(8);
+        let (tx, rx) = async_channel::bounded(16);
         let pick = tx.clone();
         let titles = tx.clone();
         let view = WebViewBuilder::new()
@@ -256,8 +505,6 @@ impl Desktop {
         panel.native_bounds.set(None);
         panel.target = target;
         panel.mark = false;
-        panel.selector = None;
-        panel.line = None;
         panel.error = None;
         cx.notify();
         // A late navigation event must not overwrite a new session or an edited address.
@@ -316,40 +563,139 @@ impl Desktop {
                                 tab.address = url.clone();
                             }
                             tab.target = url;
-                            tab.selector = None;
                             cx.notify();
                         }
                         return true;
                     }
-                    let (next, finished) = match next {
-                        Event::Page(url, finished) => (url, finished),
-                        Event::Title(_) | Event::Icon(_) => unreachable!(),
-                        Event::Pick(css) => {
-                            if p.mark {
-                                p.selector = Some(css);
-                                p.line = None;
-                                p.mark = false;
-                                p.drawer = Drawer::Notes;
+                    match next {
+                        Event::Page(url, finished) => {
+                            p.mark = false;
+                            if p.address.read(cx).value().trim() == p.target && url != p.target {
+                                p.set_target(url.clone(), window, cx);
+                            }
+                            p.target = url;
+                            if finished {
                                 p.sync_pins(&this.chats[this.active].design_notes);
+                            }
+                            cx.notify();
+                            true
+                        }
+                        Event::CancelPick => {
+                            p.mark = false;
+                            p.release_native_focus();
+                            cx.notify();
+                            true
+                        }
+                        Event::CreateNote(payload) => {
+                            p.mark = false;
+                            p.show_pins = true;
+                            let Some(clean_url) = clean_native_target(&p.target) else {
+                                return true;
+                            };
+                            let note_id = uuid::Uuid::new_v4();
+                            let chat_id = this.active;
+                            let note = DesignNote {
+                                id: note_id,
+                                target: clean_url,
+                                device: "native".into(),
+                                pin_selector: payload.pin_selector,
+                                selector: payload.selector,
+                                tag: payload.tag,
+                                role: payload.role,
+                                text: payload.text,
+                                classes: payload.classes,
+                                nearby_text: payload.nearby_text,
+                                line: None,
+                                comment: payload.comment,
+                                snapshot: None,
+                            };
+                            // Capture cropped snapshot BEFORE painting the new pin so the pin does not obscure the element.
+                            let snapshot_rx =
+                                payload.rect.zip(p.native.as_ref()).map(|(rect, view)| {
+                                    let viewport_size = p.native_bounds.get().map(|b| {
+                                        (
+                                            f32::from(b.size.width) as f64,
+                                            f32::from(b.size.height) as f64,
+                                        )
+                                    });
+                                    capture_native_snapshot(view, rect, viewport_size)
+                                });
+                            this.chats[chat_id].design_notes.push(note);
+                            if let Some(p) = &this.qa {
                                 p.release_native_focus();
-                                p.text.update(cx, |s, cx| s.focus(window, cx));
+                                if snapshot_rx.is_none() {
+                                    p.sync_pins(&this.chats[chat_id].design_notes);
+                                }
+                            }
+                            this.save(cx);
+                            cx.notify();
+                            if let Some(rx) = snapshot_rx {
+                                let store = this.storage.as_ref().map(Storage::artifacts);
+                                let executor = cx.background_executor().clone();
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let png = rx.await.ok().flatten();
+                                    let saved = match (png, store) {
+                                        (Some(bytes), Some(store)) => {
+                                            executor
+                                                .spawn(async move {
+                                                    let mut file =
+                                                        store.import_clipboard(bytes).ok()?;
+                                                    file.name = "ui-note.png".into();
+                                                    Some(file)
+                                                })
+                                                .await
+                                        }
+                                        _ => None,
+                                    };
+                                    let _ = this.update(cx, |this, cx| {
+                                        if let Some(file) = saved {
+                                            this.attach_snapshot_to_note(chat_id, note_id, file);
+                                            this.save(cx);
+                                        }
+                                        if this.active == chat_id
+                                            && let Some(p) = &this.qa
+                                        {
+                                            p.sync_pins(&this.chats[chat_id].design_notes);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }
+                            true
+                        }
+                        Event::UpdateNote(payload) => {
+                            if let Ok(id) = uuid::Uuid::parse_str(&payload.id)
+                                && let Some(note) = this.chats[this.active]
+                                    .design_notes
+                                    .iter_mut()
+                                    .find(|n| n.id == id)
+                            {
+                                note.comment = payload.comment;
+                                if let Some(p) = &this.qa {
+                                    p.sync_pins(&this.chats[this.active].design_notes);
+                                    p.release_native_focus();
+                                }
+                                this.save(cx);
                                 cx.notify();
                             }
-                            return true;
+                            true
                         }
-                    };
-                    p.mark = false;
-                    p.selector = None;
-                    p.line = None;
-                    if p.address.read(cx).value().trim() == p.target && next != p.target {
-                        p.set_target(next.clone(), window, cx);
+                        Event::DeleteNote(id) => {
+                            let before = this.chats[this.active].design_notes.len();
+                            this.chats[this.active].design_notes.retain(|n| n.id != id);
+                            if this.chats[this.active].design_notes.len() != before {
+                                if let Some(p) = &this.qa {
+                                    p.sync_pins(&this.chats[this.active].design_notes);
+                                    p.release_native_focus();
+                                }
+                                this.save(cx);
+                                cx.notify();
+                            }
+                            true
+                        }
+                        Event::Title(_) | Event::Icon(_) => unreachable!(),
                     }
-                    p.target = next;
-                    if finished {
-                        p.sync_pins(&this.chats[this.active].design_notes);
-                    }
-                    cx.notify();
-                    true
                 }) else {
                     break;
                 };
@@ -413,19 +759,60 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Url, permitted};
+    use super::{DesignNote, Url, permitted};
 
     #[test]
     fn native_pins_only_include_matching_paths_and_valid_selectors() {
         let notes = vec![
-            "http://localhost/other (native) · CSS :nth-child(1): other".into(),
-            "http://localhost/cart (native) · CSS :nth-child(2): private text".into(),
-            "http://localhost/cart (native) · CSS script: invalid".into(),
+            DesignNote {
+                id: uuid::Uuid::nil(),
+                target: "http://localhost/other".into(),
+                device: "native".into(),
+                pin_selector: ":nth-child(1)".into(),
+                comment: "other".into(),
+                ..Default::default()
+            },
+            DesignNote {
+                id: uuid::Uuid::nil(),
+                target: "http://localhost/cart".into(),
+                device: "native".into(),
+                pin_selector: ":nth-child(2)".into(),
+                tag: "button".into(),
+                text: Some("Checkout".into()),
+                comment: "check total".into(),
+                ..Default::default()
+            },
+            DesignNote {
+                id: uuid::Uuid::nil(),
+                target: "http://localhost/cart".into(),
+                device: "native".into(),
+                pin_selector: "script".into(),
+                comment: "invalid".into(),
+                ..Default::default()
+            },
         ];
-        assert_eq!(
-            super::pin_data("http://localhost/cart?q=2#item", &notes),
-            vec![(2, ":nth-child(2)".into())]
-        );
+        let pins = super::pin_data("http://localhost/cart?q=2#item", &notes);
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].number, 2);
+        assert_eq!(pins[0].css, ":nth-child(2)");
+        assert_eq!(pins[0].header, "button \"Checkout\"");
+    }
+
+    #[test]
+    fn ipc_parses_structured_note_events_and_rejects_invalid_selectors() {
+        let ok = r#"note:create:{"pin_selector":":nth-child(1) > :nth-child(2)","selector":"button.tab","tag":"button","role":"tab","text":"Resume","classes":["tab"],"nearby_text":"Rincian","rect":[10,20,100,40],"comment":"cek kategori"}"#;
+        assert!(matches!(super::ipc(ok), Some(super::Event::CreateNote(_))));
+
+        let bad_sel = r#"note:create:{"pin_selector":"body > script","comment":"bad"}"#;
+        assert!(super::ipc(bad_sel).is_none());
+
+        let empty_comment = r#"note:create:{"pin_selector":":nth-child(1)","comment":"   "}"#;
+        assert!(super::ipc(empty_comment).is_none());
+
+        assert!(matches!(
+            super::ipc("pick:cancel"),
+            Some(super::Event::CancelPick)
+        ));
     }
 
     #[test]

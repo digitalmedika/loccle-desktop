@@ -25,9 +25,28 @@ pub struct Geometry {
     pub pins: Vec<(usize, f32, f32)>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ElementPick {
+    pub pin_selector: String,
+    pub selector: String,
+    pub tag: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub nearby_text: Option<String>,
+    #[serde(default)]
+    pub line: Option<usize>,
+    /// Normalized [x, y, width, height] in viewport coordinates (0..=1).
+    pub rect: [f32; 4],
+}
+
 pub struct Frame {
     pub jpeg: Vec<u8>,
-    pub selection: Option<(String, Option<usize>)>,
+    pub selection: Option<ElementPick>,
     pub geometry: Geometry,
 }
 
@@ -183,8 +202,8 @@ fn source_line(page: &Page, selector: &str) -> Option<usize> {
     found
 }
 
-async fn interact(page: &mut Page, event: Input) -> Result<Option<(String, Option<usize>)>> {
-    let mut selector = None;
+async fn interact(page: &mut Page, event: Input) -> Result<Option<ElementPick>> {
+    let mut selection = None;
     match event {
         Input::Inspect(x, y) | Input::Click(x, y) => {
             let point = page
@@ -196,22 +215,73 @@ async fn interact(page: &mut Page, event: Input) -> Result<Option<(String, Optio
             );
             if matches!(event, Input::Inspect(..)) {
                 let js = r#"((x,y)=>{
-                    let el=document.elementFromPoint(x,y), path=[];
-                    while(el){
-                        if(el.id && document.querySelectorAll('#'+CSS.escape(el.id)).length===1){
-                            path.unshift('#'+CSS.escape(el.id)); break;
+                    const el = document.elementFromPoint(x, y);
+                    if (!el) return null;
+                    const clean = (s, m) => (s || '').replace(/\s+/g, ' ').trim().slice(0, m);
+                    const clsOf = node => {
+                        const out = [];
+                        for (const c of (node.classList || [])) {
+                            if (!c || c.length > 40 || /[:/\[\]]/.test(c)) continue;
+                            out.push(c);
+                            if (out.length >= 6) break;
                         }
-                        const index=el.parentElement ? Array.from(el.parentElement.children).indexOf(el)+1 : 1;
-                        path.unshift(CSS.escape(el.localName)+':nth-child('+index+')');
-                        el=el.parentElement;
+                        return out;
+                    };
+                    const pinPath = [];
+                    for (let cur = el; cur; cur = cur.parentElement) {
+                        const idx = cur.parentElement ? Array.from(cur.parentElement.children).indexOf(cur) + 1 : 1;
+                        pinPath.unshift(':nth-child(' + idx + ')');
                     }
-                    return path.join(' > ');
+                    let selector = '';
+                    if (el.id && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+                        selector = '#' + CSS.escape(el.id);
+                    } else {
+                        const parts = [];
+                        let cur = el;
+                        for (let d = 0; cur && cur.nodeType === 1 && d < 4; d++) {
+                            if (cur.id) { parts.unshift('#' + CSS.escape(cur.id)); break; }
+                            let seg = cur.localName;
+                            const cls = clsOf(cur).slice(0, 2);
+                            if (cls.length) seg += '.' + cls.map(c => CSS.escape(c)).join('.');
+                            else if (cur.getAttribute?.('role')) seg += '[role="' + cur.getAttribute('role') + '"]';
+                            if (cur.parentElement) {
+                                const same = Array.from(cur.parentElement.children).filter(c => c.localName === cur.localName);
+                                if (same.length > 1) seg += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
+                            }
+                            parts.unshift(seg);
+                            cur = cur.parentElement;
+                        }
+                        selector = parts.join(' > ').slice(0, 240);
+                    }
+                    const text = clean(el.innerText || el.getAttribute?.('aria-label') || el.getAttribute?.('placeholder') || el.getAttribute?.('alt') || el.value || '', 120);
+                    const nearby = [];
+                    const push = s => { const t = clean(s, 60); if (t && t !== text && !nearby.includes(t)) nearby.push(t); };
+                    if (el.parentElement) {
+                        for (const sib of el.parentElement.children) {
+                            if (sib !== el) push(sib.innerText || sib.getAttribute?.('aria-label') || '');
+                            if (nearby.length >= 4) break;
+                        }
+                    }
+                    const r = el.getBoundingClientRect();
+                    const w = Math.max(1, innerWidth), h = Math.max(1, innerHeight);
+                    return {
+                        pin_selector: pinPath.join(' > ').slice(0, 1024),
+                        selector,
+                        tag: el.localName || 'div',
+                        role: clean(el.getAttribute?.('role') || '', 40) || null,
+                        text: text || null,
+                        classes: clsOf(el),
+                        nearby_text: nearby.length ? nearby.join(' · ').slice(0, 180) : null,
+                        rect: [Math.max(0, r.left / w), Math.max(0, r.top / h), Math.max(0, r.width / w), Math.max(0, r.height / h)]
+                    };
                 })"#;
                 let value = page.evaluate(&format!("{js}({x},{y})")).await?;
-                selector = value
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.len() < 1024)
-                    .map(|s| (s.to_owned(), source_line(page, s)));
+                if let Ok(mut pick) = serde_json::from_value::<ElementPick>(value)
+                    && !pick.pin_selector.is_empty()
+                {
+                    pick.line = source_line(page, &pick.selector);
+                    selection = Some(pick);
+                }
             } else {
                 for kind in ["mousePressed", "mouseReleased"] {
                     page.call(
@@ -265,7 +335,7 @@ async fn interact(page: &mut Page, event: Input) -> Result<Option<(String, Optio
         }
         Input::Refresh => {}
     }
-    Ok(selector)
+    Ok(selection)
 }
 
 #[cfg(test)]
@@ -309,8 +379,13 @@ mod tests {
         let url = super::super::super::resolve(&root, "index.html").unwrap();
         let (mut page, _chrome, _profile) = launch(root, url).await.unwrap();
         page.navigate(Viewport::Desktop).await.unwrap();
-        let selector = interact(&mut page, Input::Inspect(0.5, 0.5)).await.unwrap();
-        assert_eq!(selector, Some(("#who".into(), Some(1))));
+        let pick = interact(&mut page, Input::Inspect(0.5, 0.5))
+            .await
+            .unwrap()
+            .expect("element pick");
+        assert_eq!(pick.selector, "#who");
+        assert_eq!(pick.line, Some(1));
+        assert_eq!(pick.tag, "input");
         let geometry = locate(
             &mut page,
             &Overlay {

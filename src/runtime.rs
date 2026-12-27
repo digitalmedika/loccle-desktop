@@ -223,6 +223,92 @@ fn configure_attached_image(config: &mut AgentConfig, job: ImageJob) {
     );
 }
 
+#[derive(Clone, Default)]
+pub struct DesignNotesContext {
+    pub notes: Vec<crate::design_review::DesignNote>,
+    pub store: Option<crate::artifacts::ImageStore>,
+}
+
+fn configure_design_notes(config: &mut AgentConfig, ctx: DesignNotesContext) {
+    if ctx.notes.is_empty() {
+        return;
+    }
+    let mut section = crate::design_review::format_notes_for_agent(&ctx.notes);
+    let snapshots: Vec<(usize, String, crate::artifacts::ImageFile)> = ctx
+        .notes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, note)| Some((i + 1, note.display_header(), note.snapshot.clone()?)))
+        .collect();
+    if !snapshots.is_empty()
+        && let Some(store) = ctx.store
+    {
+        config
+            .tool_context_metadata
+            .get_or_insert_default()
+            .insert("modelSupportsImages".into(), true.into());
+        section.push_str(
+            "\n\nCropped element screenshot(s) are available for the attached UI notes. Call `read_ui_note_snapshots` to visually inspect them alongside the element context above.",
+        );
+        config
+            .tool_policies
+            .insert("read_ui_note_snapshots".into(), ToolPolicy::auto_approved());
+        config.tools.push(
+            loccle::create_tool(
+                "read_ui_note_snapshots",
+                "Read the cropped element screenshot(s) captured for the user's attached UI notes.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+                move |_args: serde_json::Value, _ctx| {
+                    let store = store.clone();
+                    let snapshots = snapshots.clone();
+                    async move {
+                        let items = tokio::task::spawn_blocking(move || {
+                            use base64::Engine as _;
+                            let mut parts = Vec::new();
+                            for (num, header, file) in snapshots {
+                                match store.read_upload(&file) {
+                                    Ok((bytes, mime, _)) => {
+                                        let encoded =
+                                            base64::engine::general_purpose::STANDARD.encode(bytes);
+                                        parts.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": format!("UI Note #{num} — {header}")
+                                        }));
+                                        parts.push(serde_json::json!({
+                                            "type": "image",
+                                            "mediaType": mime,
+                                            "data": encoded
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        parts.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": format!("UI Note #{num} — snapshot unavailable ({err})")
+                                        }));
+                                    }
+                                }
+                            }
+                            parts
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        Ok::<_, String>(serde_json::Value::Array(items))
+                    }
+                },
+            )
+            .arced(),
+        );
+    }
+    config.system_prompt = Some(match config.system_prompt.take() {
+        Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{section}"),
+        _ => section,
+    });
+}
+
 // A dedicated channel per run prevents late updates from reaching another chat.
 pub fn start(
     provider: Provider,
@@ -230,15 +316,16 @@ pub fn start(
     prompt: String,
     tools: RunTools,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
-    start_with_image(provider, history, prompt, tools, None)
+    start_with_context(provider, history, prompt, tools, None, None)
 }
 
-pub fn start_with_image(
+pub fn start_with_context(
     provider: Provider,
     history: Vec<AgentMessage>,
     prompt: String,
     tools: RunTools,
     attached_image: Option<ImageJob>,
+    design_notes: Option<DesignNotesContext>,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let mut config = provider.config().map_err(std::io::Error::other)?;
     config.initial_messages = history;
@@ -260,7 +347,8 @@ pub fn start_with_image(
         tools => tools,
     };
     let attached_image = if is_demo { None } else { attached_image };
-    launch_with_image(config, prompt, tools, attached_image)
+    let design_notes = if is_demo { None } else { design_notes };
+    launch_with_image(config, prompt, tools, attached_image, design_notes)
 }
 
 pub fn start_media(
@@ -302,7 +390,7 @@ fn launch(
     prompt: String,
     tools: RunTools,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
-    launch_with_image(config, prompt, tools, None)
+    launch_with_image(config, prompt, tools, None, None)
 }
 
 fn launch_with_image(
@@ -310,14 +398,23 @@ fn launch_with_image(
     prompt: String,
     tools: RunTools,
     attached_image: Option<ImageJob>,
+    design_notes: Option<DesignNotesContext>,
 ) -> std::io::Result<(oneshot::Sender<()>, Receiver<Update>)> {
     let (tx, rx) = async_channel::unbounded();
     let (stop, cancel) = oneshot::channel();
     std::thread::Builder::new()
         .name("loccle-agent".into())
         .spawn(move || {
-            let outcome = run(config, prompt, tools, attached_image, cancel, tx.clone())
-                .unwrap_or_else(Update::Error);
+            let outcome = run(
+                config,
+                prompt,
+                tools,
+                attached_image,
+                design_notes,
+                cancel,
+                tx.clone(),
+            )
+            .unwrap_or_else(Update::Error);
             let _ = tx.try_send(outcome);
         })?;
     Ok((stop, rx))
@@ -328,6 +425,7 @@ fn run(
     prompt: String,
     tools: RunTools,
     attached_image: Option<ImageJob>,
+    design_notes: Option<DesignNotesContext>,
     mut cancel: oneshot::Receiver<()>,
     tx: async_channel::Sender<Update>,
 ) -> Result<Update, String> {
@@ -596,6 +694,9 @@ fn run(
     if let Some(image_job) = attached_image {
         configure_attached_image(&mut config, image_job);
     }
+    if let Some(notes_ctx) = design_notes {
+        configure_design_notes(&mut config, notes_ctx);
+    }
     let mut agent = Agent::new(config).map_err(|_| "Check provider configuration".to_string())?;
     let sub_diffs = Arc::clone(&pending_diffs);
     let sub_rejected = Arc::clone(&rejected_calls);
@@ -617,6 +718,7 @@ fn run(
                 "render_motion" => "Rendering motion clip…",
                 "create_presentation" => "Generating PowerPoint deck…",
                 "read_attached_image" => "Inspecting attached image…",
+                "read_ui_note_snapshots" => "Inspecting UI note snapshots…",
                 _ => "Running tool…",
             };
             let _ = tx.try_send(Update::Progress(stage));
@@ -1686,6 +1788,7 @@ mod tests {
             "What is in this screenshot?".into(),
             RunTools::CodingChat,
             Some(ImageJob { store, input }),
+            None,
         )
         .unwrap();
         let mut reply = String::new();

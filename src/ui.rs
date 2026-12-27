@@ -148,6 +148,13 @@ struct Turn {
     status: TurnStatus,
     #[serde(default)]
     attachment: Option<ImageFile>,
+    #[serde(
+        default,
+        deserialize_with = "crate::design_review::deserialize_design_notes"
+    )]
+    design_notes: Vec<crate::design_review::DesignNote>,
+    #[serde(default)]
+    hide_prompt: bool,
     #[serde(default)]
     images: Vec<ImageFile>,
     #[serde(default)]
@@ -186,10 +193,26 @@ fn truncate_for_history(text: &str, max_chars: usize) -> String {
 
 impl Turn {
     fn prompt(&self) -> String {
+        if self.hide_prompt {
+            return String::new();
+        }
         self.messages
             .first()
             .map(AgentMessage::text)
             .unwrap_or_default()
+    }
+
+    fn history_user_prompt(&self) -> String {
+        let base = self.prompt();
+        if self.design_notes.is_empty() {
+            return base;
+        }
+        let notes = crate::design_review::format_notes_for_agent(&self.design_notes);
+        if base.trim().is_empty() {
+            notes
+        } else {
+            format!("{base}\n\n{notes}")
+        }
     }
 
     fn answer(&self) -> String {
@@ -322,7 +345,7 @@ impl Turn {
 
     fn model_history(&self) -> Vec<AgentMessage> {
         if let TurnStatus::Incomplete(notice) = &self.status {
-            let prompt = self.prompt();
+            let prompt = self.history_user_prompt();
             if prompt.trim().is_empty() {
                 return Vec::new();
             }
@@ -343,7 +366,7 @@ impl Turn {
                 ),
             ];
         }
-        let filtered: Vec<AgentMessage> = if !self
+        let mut filtered: Vec<AgentMessage> = if !self
             .messages
             .iter()
             .any(|message| message.role == AgentMessageRole::Tool)
@@ -363,13 +386,20 @@ impl Turn {
                 })
                 .collect()
         };
+        if !self.design_notes.is_empty()
+            && let Some(first) = filtered
+                .iter_mut()
+                .find(|m| m.role == AgentMessageRole::User)
+        {
+            *first = AgentMessage::user(self.history_user_prompt());
+        }
         if filtered
             .iter()
             .any(|message| message.role == AgentMessageRole::Assistant)
         {
             return filtered;
         }
-        let prompt = self.prompt();
+        let prompt = self.history_user_prompt();
         if prompt.trim().is_empty() {
             return Vec::new();
         }
@@ -418,8 +448,11 @@ struct Chat {
     coding_mode: crate::coding::CodingMode,
     #[serde(default)]
     coding_checkpoints: bool,
-    #[serde(default)]
-    design_notes: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::design_review::deserialize_design_notes"
+    )]
+    design_notes: Vec<crate::design_review::DesignNote>,
     #[serde(default)]
     browser_headless: bool,
     #[serde(default)]
@@ -495,7 +528,16 @@ impl Chat {
         self.turns
             .first()
             .map(|t| {
-                t.prompt()
+                let prompt = t.prompt();
+                let source = if prompt.trim().is_empty() {
+                    t.design_notes
+                        .first()
+                        .map(|n| n.comment.as_str())
+                        .unwrap_or_default()
+                } else {
+                    prompt.as_str()
+                };
+                source
                     .lines()
                     .next()
                     .unwrap_or_default()
@@ -503,6 +545,7 @@ impl Chat {
                     .take(48)
                     .collect()
             })
+            .filter(|s: &String| !s.trim().is_empty())
             .unwrap_or_else(|| "New chat".into())
     }
 }
@@ -1210,11 +1253,17 @@ impl Desktop {
         let can_send_image_only = skill.accepts_image_attachment()
             && !skill.needs_attachment()
             && chat.attachment.is_some();
-        if raw_prompt.is_empty() && !can_send_image_only {
+        let has_design_notes = !chat.design_notes.is_empty();
+        if raw_prompt.is_empty() && !can_send_image_only && !has_design_notes {
             return;
         }
+        let hide_prompt = raw_prompt.is_empty() && has_design_notes;
         let prompt = if raw_prompt.is_empty() {
-            "Inspect the attached image.".to_owned()
+            if has_design_notes {
+                "Review and address the attached UI notes.".to_owned()
+            } else {
+                "Inspect the attached image.".to_owned()
+            }
         } else {
             raw_prompt
         };
@@ -1294,6 +1343,11 @@ impl Desktop {
                     .map(|(input, store)| ImageJob { store, input })
             })
             .flatten();
+        let pending_notes = chat.design_notes.clone();
+        let notes_context = (!pending_notes.is_empty()).then(|| runtime::DesignNotesContext {
+            notes: pending_notes.clone(),
+            store: self.storage.as_ref().map(Storage::artifacts),
+        });
         let (worker, history_len) = if skill == Skill::PowerPoint {
             let Some(store) = self.storage.as_ref().map(Storage::presentations) else {
                 self.error = Some("PowerPoint needs local workspace storage.".into());
@@ -1307,12 +1361,13 @@ impl Desktop {
                 preferred_theme: chat.deck_theme,
             };
             (
-                runtime::start_with_image(
+                runtime::start_with_context(
                     self.provider.clone(),
                     history,
                     prompt.clone(),
                     RunTools::Presentation(job),
                     attached_image,
+                    notes_context,
                 ),
                 len,
             )
@@ -1327,12 +1382,13 @@ impl Desktop {
                 image_store: self.storage.as_ref().map(Storage::artifacts),
             };
             (
-                runtime::start_with_image(
+                runtime::start_with_context(
                     self.provider.clone(),
                     history,
                     prompt.clone(),
                     RunTools::Browser(job),
                     attached_image,
+                    notes_context,
                 ),
                 len,
             )
@@ -1350,12 +1406,13 @@ impl Desktop {
                 None => RunTools::CodingChat,
             };
             (
-                runtime::start_with_image(
+                runtime::start_with_context(
                     self.provider.clone(),
                     history,
                     prompt.clone(),
                     tools,
                     attached_image,
+                    notes_context,
                 ),
                 len,
             )
@@ -1440,12 +1497,13 @@ impl Desktop {
             let history = chat.model_history();
             let len = history.len();
             (
-                runtime::start_with_image(
+                runtime::start_with_context(
                     self.provider.clone(),
                     history,
                     prompt.clone(),
                     tools,
                     attached_image,
+                    notes_context,
                 ),
                 len,
             )
@@ -1471,10 +1529,13 @@ impl Desktop {
         if !skill.needs_attachment() {
             chat.attachment = None;
         }
+        let sent_notes = std::mem::take(&mut chat.design_notes);
         chat.turns.push(Turn {
             messages: vec![AgentMessage::user(prompt)],
             status: TurnStatus::Running,
             attachment,
+            design_notes: sent_notes,
+            hide_prompt,
             images: Vec::new(),
             motions: Vec::new(),
             remote_image,
@@ -1488,6 +1549,7 @@ impl Desktop {
         chat.scroll.scroll_to_bottom();
         chat.draft.clear();
         chat.artifact_notice = None;
+        self.sync_browser_pins();
         self.save(cx);
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -2661,6 +2723,7 @@ impl Desktop {
         let empty_input = !busy
             && !other
             && self.input.read(cx).value().trim().is_empty()
+            && chat.design_notes.is_empty()
             && !(chat.skill.accepts_image_attachment()
                 && !chat.skill.needs_attachment()
                 && chat.attachment.is_some());
@@ -2755,6 +2818,19 @@ impl Desktop {
                     .border_color(rgb(0xd5d4e3))
                     .bg(white())
                     .shadow_sm()
+                    .when(!chat.design_notes.is_empty() && !busy, |composer| {
+                        composer.child(column().gap_1p5().children(
+                            chat.design_notes.iter().enumerate().map(|(i, note)| {
+                                self.design_note_card(
+                                    i,
+                                    note,
+                                    true,
+                                    SharedString::from(format!("composer-note-{}", self.active)),
+                                    cx,
+                                )
+                            }),
+                        ))
+                    })
                     .child(
                         Textarea::new(&self.input)
                             .appearance(false)
@@ -3611,7 +3687,23 @@ impl Render for Desktop {
                                             ),
                                     )
                                 })
-                                .child(turn.prompt()),
+                                .when(!turn.design_notes.is_empty(), |bubble| {
+                                    bubble.child(column().gap_1p5().children(
+                                        turn.design_notes.iter().enumerate().map(|(ni, note)| {
+                                            self.design_note_card(
+                                                ni,
+                                                note,
+                                                false,
+                                                SharedString::from(format!(
+                                                    "turn-note-{}-{index}",
+                                                    self.active
+                                                )),
+                                                cx,
+                                            )
+                                        }),
+                                    ))
+                                })
+                                .when(!turn.prompt().is_empty(), |bubble| bubble.child(turn.prompt())),
                         ),
                     )
                     .when(!turn.coding_events.is_empty(), |turn_col| {
@@ -3839,6 +3931,8 @@ mod tests {
                         messages: vec![loccle::AgentMessage::user("First message")],
                         status: TurnStatus::Running,
                         attachment: None,
+                        design_notes: vec![],
+                        hide_prompt: false,
                         images: Vec::new(),
                         motions: Vec::new(),
                         remote_image: false,
@@ -3910,6 +4004,8 @@ mod tests {
                     ],
                     status: TurnStatus::Complete,
                     attachment: None,
+                    design_notes: vec![],
+                    hide_prompt: false,
                     images: Vec::new(),
                     motions: Vec::new(),
                     remote_image: false,
@@ -3926,6 +4022,8 @@ mod tests {
                     )],
                     status: TurnStatus::Incomplete("Provider request failed.".into()),
                     attachment: None,
+                    design_notes: vec![],
+                    hide_prompt: false,
                     images: Vec::new(),
                     motions: Vec::new(),
                     remote_image: false,
@@ -3992,6 +4090,8 @@ mod tests {
             ],
             status: TurnStatus::Complete,
             attachment: None,
+            design_notes: vec![],
+            hide_prompt: false,
             images: Vec::new(),
             motions: Vec::new(),
             remote_image: false,
@@ -4072,6 +4172,8 @@ mod tests {
                     messages: vec![loccle::AgentMessage::user("Make a 5s promo")],
                     status: TurnStatus::Complete,
                     attachment: None,
+                    design_notes: vec![],
+                    hide_prompt: false,
                     images: Vec::new(),
                     motions: vec![clip.clone()],
                     remote_image: false,
@@ -4139,6 +4241,8 @@ mod tests {
                     messages: vec![loccle::AgentMessage::user("Fix lib.rs and run tests")],
                     status: TurnStatus::Complete,
                     attachment: None,
+                    design_notes: vec![],
+                    hide_prompt: false,
                     images: Vec::new(),
                     motions: Vec::new(),
                     remote_image: false,
@@ -4197,6 +4301,8 @@ mod tests {
                 messages: vec![loccle::AgentMessage::user(prompt)],
                 status: TurnStatus::Complete,
                 attachment: None,
+                design_notes: vec![],
+                hide_prompt: false,
                 images: Vec::new(),
                 motions: vec![clip],
                 remote_image: false,
@@ -4274,6 +4380,8 @@ mod tests {
                     messages: vec![loccle::AgentMessage::user("Create a pitch deck")],
                     status: TurnStatus::Complete,
                     attachment: None,
+                    design_notes: vec![],
+                    hide_prompt: false,
                     images: Vec::new(),
                     motions: Vec::new(),
                     remote_image: false,
@@ -4424,6 +4532,8 @@ mod tests {
                             messages: vec![loccle::AgentMessage::user("Pad the image")],
                             status: TurnStatus::Complete,
                             attachment: Some(input),
+                            design_notes: vec![],
+                            hide_prompt: false,
                             images: vec![output],
                             motions: Vec::new(),
                             remote_image: false,
@@ -4496,6 +4606,8 @@ mod tests {
                             messages: vec![loccle::AgentMessage::user("Render a clip")],
                             status: TurnStatus::Complete,
                             attachment: None,
+                            design_notes: vec![],
+                            hide_prompt: false,
                             images: Vec::new(),
                             motions: vec![clip],
                             remote_image: false,
@@ -4520,6 +4632,8 @@ mod tests {
                             messages: vec![loccle::AgentMessage::user("Patch and verify")],
                             status: TurnStatus::Complete,
                             attachment: None,
+                            design_notes: vec![],
+                            hide_prompt: false,
                             images: Vec::new(),
                             motions: Vec::new(),
                             remote_image: false,
