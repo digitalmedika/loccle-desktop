@@ -81,6 +81,14 @@ impl Panel {
         let _ = view.evaluate_script(&format!("({})({data})", include_str!("pins.js")));
     }
 
+    /// WKWebView/WebView2 keep keyboard focus after a page click, so keys typed into
+    /// Loccle inputs (Space, Delete) would scroll or navigate the page instead.
+    pub(in crate::ui) fn release_native_focus(&self) {
+        if let Some(view) = &self.native {
+            let _ = view.focus_parent();
+        }
+    }
+
     pub(super) fn stop_native_pick(&self) {
         if let Some(view) = &self.native {
             let _ = view.evaluate_script("window.__loccleStopPick?.()");
@@ -323,6 +331,7 @@ impl Desktop {
                                 p.mark = false;
                                 p.drawer = Drawer::Notes;
                                 p.sync_pins(&this.chats[this.active].design_notes);
+                                p.release_native_focus();
                                 p.text.update(cx, |s, cx| s.focus(window, cx));
                                 cx.notify();
                             }

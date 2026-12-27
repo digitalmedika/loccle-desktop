@@ -3285,6 +3285,14 @@ impl Desktop {
     }
 
     fn bind_root_actions(&self, root: Div, cx: &Context<Self>) -> Div {
+        // Clicks on the native page go straight to the WebView; any click on Loccle's own UI
+        // must take keyboard focus back so typing never reaches the page.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let root = root.capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            if let Some(panel) = &this.qa {
+                panel.release_native_focus();
+            }
+        }));
         root.on_action(cx.listener(|this, _: &NewChat, window, cx| {
             this.new_chat(None, window, cx);
         }))
