@@ -238,11 +238,10 @@ before writing, and run approved verification commands.
     same tab and viewport. Click to interact, scroll with the mouse wheel or
     PageUp/PageDown, and type or paste directly. Snapshots update after input
     and periodically while idle (150 ms between captures).
-  - **Desktop**, **Tablet** (768px), and **Mobile** (390px) switch viewport size
-    across both engines (logical width framing on native tabs; emulated viewport
-    dimensions on Chrome tabs).
-  - **Auto ↻** (off by default) reloads the active tab after agent frontend
-    patches and may reset form data.
+  - **Desktop / Tablet / Mobile** cycles viewport size right from the address
+    bar (or pick directly inside **⋯**).
+  - **Auto-reload** (inside **⋯**) defaults to on for static project HTML and
+    off for loopback dev servers (which already have HMR); toggle anytime.
   - **Inspect** highlights elements under the pointer across both engines.
     Clicking an element opens a floating note popup right next to it (Enter to
     add, Esc to cancel). Saved notes place clickable numbered pins on the page
@@ -251,16 +250,17 @@ before writing, and run approved verification commands.
     chat composer. Behind the scenes, semantic element context (route, tag,
     role, text, classes, readable selector, nearby text) and cropped snapshots
     are shared with the agent without cluttering chat bubbles.
-  - **Checks** displays live and saved agent visual checks without disrupting
-    open browser tabs. Drag across a capture to compare Before / After with the
-    previous capture for the same target, dimensions and actions. **Failed**
-    indicates overflow, broken images or JS/console errors; **Warning**
-    indicates blocked requests or incomplete actions. **Passed** covers only
-    these checks, not design quality.
-  - **↗** opens the current local URL or static HTML in the default external
-    browser (which may use a different signed-in account). Agent
-    `open_web_preview` requests open in this workspace without replacing a
-    running preview. Use trusted apps and test data.
+  - **Checks** appears automatically in the tab bar when agent visual checks
+    run or have saved captures, without disrupting open browser tabs. Drag
+    across a capture to compare Before / After with the previous capture for
+    the same target, dimensions and actions. **Failed** indicates overflow,
+    broken images or JS/console errors; **Warning** indicates blocked requests
+    or incomplete actions. **Passed** covers only these checks, not design
+    quality.
+  - **⋯** holds secondary actions (**Auto-reload**, **Open externally ↗**, and
+    **DevTools** in debug builds). Agent `open_web_preview` requests open in
+    this workspace without replacing a running preview. Use trusted apps and
+    test data.
 - Ask for visual verification anywhere in a project Coding message, in any language
   the model understands. For example: `Coba lihat tampilan index.html di HP, apakah teksnya terpotong?`
   The model interprets intent, not keywords. It must quote the current request

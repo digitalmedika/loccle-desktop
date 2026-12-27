@@ -9,6 +9,8 @@ use wry::{
 
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateNotePayload {
+    #[serde(default)]
+    pub url: Option<String>,
     pub pin_selector: String,
     #[serde(default)]
     pub selector: String,
@@ -44,9 +46,10 @@ pub(super) struct PinPayload {
 
 pub(super) enum Event {
     Page(String, bool),
+    Route(String),
     Title(String),
     Icon(Vec<u8>),
-    CreateNote(CreateNotePayload),
+    CreateNote(Box<CreateNotePayload>),
     UpdateNote(UpdateNotePayload),
     DeleteNote(uuid::Uuid),
     CancelPick,
@@ -63,6 +66,13 @@ pub(super) fn ipc(message: &str) -> Option<Event> {
     if message == "pick:cancel" {
         return Some(Event::CancelPick);
     }
+    if let Some(raw) = message.strip_prefix("route:") {
+        let url = raw.trim();
+        if url.is_empty() || url.len() > 2048 {
+            return None;
+        }
+        return Some(Event::Route(url.to_owned()));
+    }
     if let Some(raw) = message.strip_prefix("note:create:") {
         if raw.len() > 12_000 {
             return None;
@@ -75,6 +85,7 @@ pub(super) fn ipc(message: &str) -> Option<Event> {
         if payload.comment.is_empty() {
             return None;
         }
+        payload.url = sanitize_opt(payload.url, 2048);
         payload.selector = payload.selector.trim().chars().take(300).collect();
         payload.tag = payload.tag.trim().chars().take(40).collect();
         payload.role = sanitize_opt(payload.role, 40);
@@ -92,7 +103,7 @@ pub(super) fn ipc(message: &str) -> Option<Event> {
         payload.rect = payload
             .rect
             .filter(|r| r.iter().all(|v| v.is_finite() && *v >= 0.0) && r[2] > 0.0 && r[3] > 0.0);
-        return Some(Event::CreateNote(payload));
+        return Some(Event::CreateNote(Box::new(payload)));
     }
     if let Some(raw) = message.strip_prefix("note:update:") {
         if raw.len() > 6_000 {
@@ -460,6 +471,7 @@ impl Desktop {
             return Ok(());
         }
         let origin = url.clone();
+        let ipc_origin = url.clone();
         let (tx, rx) = async_channel::bounded(16);
         let pick = tx.clone();
         let titles = tx.clone();
@@ -467,6 +479,7 @@ impl Desktop {
             .with_visible(false)
             .with_focused(false)
             .with_incognito(true)
+            .with_initialization_script_for_main_only(include_str!("route.js"), true)
             .with_url(url.as_str())
             .with_navigation_handler(move |next| permitted(&origin, &next))
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
@@ -474,6 +487,11 @@ impl Desktop {
             .with_download_started_handler(|_, _| false)
             .with_ipc_handler(move |request| {
                 if let Some(event) = ipc(request.body()) {
+                    if let Event::Route(ref next) = event
+                        && !permitted(&ipc_origin, next)
+                    {
+                        return;
+                    }
                     let _ = pick.try_send(event);
                 }
             })
@@ -558,7 +576,7 @@ impl Desktop {
                         else {
                             return false;
                         };
-                        if let Event::Page(url, _) = next {
+                        if let Event::Page(url, _) | Event::Route(url) = next {
                             if tab.address.trim() == tab.target {
                                 tab.address = url.clone();
                             }
@@ -580,6 +598,15 @@ impl Desktop {
                             cx.notify();
                             true
                         }
+                        Event::Route(url) => {
+                            if p.address.read(cx).value().trim() == p.target && url != p.target {
+                                p.set_target(url.clone(), window, cx);
+                            }
+                            p.target = url;
+                            p.sync_pins(&this.chats[this.active].design_notes);
+                            cx.notify();
+                            true
+                        }
                         Event::CancelPick => {
                             p.mark = false;
                             p.release_native_focus();
@@ -589,6 +616,19 @@ impl Desktop {
                         Event::CreateNote(payload) => {
                             p.mark = false;
                             p.show_pins = true;
+                            let current_target = payload
+                                .url
+                                .as_deref()
+                                .filter(|u| {
+                                    Url::parse(&p.target).is_ok_and(|origin| permitted(&origin, u))
+                                })
+                                .unwrap_or(&p.target);
+                            if current_target != p.target {
+                                if p.address.read(cx).value().trim() == p.target {
+                                    p.set_target(current_target.to_owned(), window, cx);
+                                }
+                                p.target = current_target.to_owned();
+                            }
                             let Some(clean_url) = clean_native_target(&p.target) else {
                                 return true;
                             };
@@ -813,6 +853,12 @@ mod tests {
             super::ipc("pick:cancel"),
             Some(super::Event::CancelPick)
         ));
+
+        assert!(matches!(
+            super::ipc("route:http://localhost:3000/remunerasi"),
+            Some(super::Event::Route(u)) if u == "http://localhost:3000/remunerasi"
+        ));
+        assert!(super::ipc("route:").is_none());
     }
 
     #[test]

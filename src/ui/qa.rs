@@ -232,7 +232,8 @@ pub(super) struct Panel {
     pub(super) active: usize,
     pub(super) width: Option<f32>,
     pub(super) drawer: Drawer,
-    pub(super) reload: bool,
+    pub(super) menu_open: bool,
+    pub(super) reload: Option<bool>,
     pub(super) selected_check: Option<uuid::Uuid>,
     pub(super) split: f32,
 }
@@ -310,14 +311,23 @@ impl Panel {
             active: 0,
             width: None,
             drawer: Drawer::None,
-            reload: false,
+            menu_open: false,
+            reload: None,
             selected_check: None,
             split: 0.5,
         }
     }
 
+    pub(super) fn auto_reload_enabled(&self) -> bool {
+        // Static HTML pages have no dev-server HMR, so auto-reload defaults to on there
+        // and off on loopback dev servers unless explicitly toggled.
+        self.reload.unwrap_or_else(|| {
+            self.session.is_some() && !self.target.is_empty() && Url::parse(&self.target).is_err()
+        })
+    }
+
     pub(super) fn after_patch(&mut self, diffs: &[crate::coding::FileDiffPreview]) {
-        if self.reload
+        if self.auto_reload_enabled()
             && diffs.iter().any(|file| {
                 matches!(
                     file.path.rsplit('.').next(),
@@ -384,6 +394,11 @@ fn track(bounds: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
 impl Desktop {
     pub(super) fn cancel_inspect(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(p) = &mut self.qa {
+            if p.menu_open {
+                p.menu_open = false;
+                cx.notify();
+                return true;
+            }
             if p.chrome_popup.take().is_some() {
                 cx.notify();
                 return true;
@@ -1128,6 +1143,36 @@ impl Desktop {
                     }),
             );
         }
+        if total_tabs < 8 {
+            tabs = tabs.child(
+                Button::new("browser-add-tab")
+                    .small()
+                    .ghost()
+                    .label("+")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_tab(total_tabs, false, window, cx);
+                    })),
+            );
+        }
+
+        let notes_count = chat.design_notes.len();
+        let checks_count = shots.len();
+        let show_checks_pill = checks_count > 0 || self.agent_frame.is_some();
+        let checks_label = if self.agent_frame.is_some() {
+            "Checking…".to_owned()
+        } else {
+            format!("Checks ({checks_count})")
+        };
+        let check_dot = if self.agent_frame.is_some() {
+            Some(ACCENT)
+        } else {
+            latest_status.map(|status| match status {
+                "Passed" => CHECK_OK_FG,
+                "Warning" => CHECK_WARN_FG,
+                _ => CHECK_ERR_FG,
+            })
+        };
+
         let tab_bar = row()
             .px_2()
             .h_10()
@@ -1137,16 +1182,68 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(tabs)
-            .child(
-                Button::new("browser-add-tab")
-                    .small()
-                    .ghost()
-                    .label("+")
-                    .disabled(total_tabs >= 8)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_tab(total_tabs, false, window, cx);
-                    })),
-            )
+            .when(notes_count > 0, |bar| {
+                bar.child(
+                    Button::new("browser-pins-toggle")
+                        .small()
+                        .ghost()
+                        .when(p.show_pins, |b| b.bg(rgb(PALE)))
+                        .label(format!("Pins ({notes_count})"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.qa {
+                                p.show_pins = !p.show_pins;
+                                p.sync_pins(&this.chats[this.active].design_notes);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(show_checks_pill, |bar| {
+                bar.child(
+                    div()
+                        .id("browser-checks")
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .bg(if p.drawer == Drawer::Checks {
+                            rgb(PALE)
+                        } else {
+                            rgb(0xfafafd)
+                        })
+                        .text_color(if p.drawer == Drawer::Checks {
+                            rgb(ACCENT)
+                        } else {
+                            rgb(INK)
+                        })
+                        .hover(|s| {
+                            s.bg(if p.drawer == Drawer::Checks {
+                                rgb(PALE)
+                            } else {
+                                rgb(0xebebf2)
+                            })
+                        })
+                        .when_some(check_dot, |el, color| {
+                            el.child(div().size(px(6.)).rounded_full().bg(rgb(color)))
+                        })
+                        .child(checks_label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.qa {
+                                p.drawer = if p.drawer == Drawer::Checks {
+                                    Drawer::None
+                                } else {
+                                    Drawer::Checks
+                                };
+                                p.sync_pins(&this.chats[this.active].design_notes);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("browser-close-workspace")
@@ -1161,12 +1258,17 @@ impl Desktop {
                     })),
             );
 
-        // 2. Unified Browser Toolbar (Navigation + Address Bar + Inspect)
+        // 2. Unified Browser Toolbar (Navigation + Address Bar + Viewport + Inspect + Overflow)
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let has_native = p.has_native();
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let has_native = false;
         let has_page = p.has_active_page();
+        let (vp_label, next_vp) = match p.viewport {
+            Viewport::Desktop => ("Desktop", Viewport::Tablet),
+            Viewport::Tablet => ("Tablet", Viewport::Mobile),
+            Viewport::Mobile => ("Mobile", Viewport::Desktop),
+        };
 
         let toolbar = row()
             .gap_1()
@@ -1229,11 +1331,13 @@ impl Desktop {
                     })),
             )
             .child(
-                Button::new("browser-open")
+                Button::new("browser-viewport-cycle")
                     .small()
-                    .label("Open")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_preview_target(window, cx);
+                    .ghost()
+                    .when(p.viewport != Viewport::Desktop, |b| b.bg(rgb(PALE)))
+                    .label(vp_label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_viewport(next_vp, window, cx);
                     })),
             )
             .child(
@@ -1246,183 +1350,129 @@ impl Desktop {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_inspect(cx);
                     })),
-            );
-
-        // 3. Compact Workspace Utility Strip (Viewport | Auto-reload | Pins | Checks | External | DevTools)
-        let mut viewports = row().gap_0p5().p_0p5().rounded_md().bg(rgb(0xf3f3f8));
-        for (vp, label) in [
-            (Viewport::Desktop, "Desktop"),
-            (Viewport::Tablet, "Tablet"),
-            (Viewport::Mobile, "Mobile"),
-        ] {
-            let selected = p.viewport == vp;
-            viewports = viewports.child(
-                div()
-                    .id(SharedString::from(format!("vp-{label}")))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .bg(if selected {
-                        rgb(0xffffff)
-                    } else {
-                        rgb(0xf3f3f8)
-                    })
-                    .text_color(if selected { rgb(INK) } else { rgb(MUTED) })
-                    .font_weight(if selected {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_viewport(vp, window, cx);
-                    })),
-            );
-        }
-
-        let notes_count = chat.design_notes.len();
-        let checks_count = shots.len();
-        let checks_label = if self.agent_frame.is_some() {
-            "Checking…".to_owned()
-        } else if checks_count == 0 {
-            "Checks".to_owned()
-        } else {
-            format!("Checks ({checks_count})")
-        };
-        let check_dot = if self.agent_frame.is_some() {
-            Some(ACCENT)
-        } else {
-            latest_status.map(|status| match status {
-                "Passed" => CHECK_OK_FG,
-                "Warning" => CHECK_WARN_FG,
-                _ => CHECK_ERR_FG,
-            })
-        };
-
-        let mut utility = row()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .flex_none()
-            .bg(rgb(0xfafafd))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(viewports)
-            .child(div().flex_1())
+            )
             .child(
-                Button::new("browser-auto-reload")
+                Button::new("browser-more")
                     .small()
                     .ghost()
-                    .when(p.reload, |b| b.bg(rgb(PALE)))
-                    .label(if p.reload { "Auto ↻ On" } else { "Auto ↻" })
+                    .when(p.menu_open, |b| b.bg(rgb(PALE)))
+                    .label("⋯")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(p) = &mut this.qa {
-                            p.reload = !p.reload;
+                            p.menu_open = !p.menu_open;
                         }
                         cx.notify();
                     })),
-            )
-            .when(notes_count > 0, |bar| {
-                bar.child(
-                    Button::new("browser-pins-toggle")
+            );
+
+        // 3. Optional slim overflow strip (only visible when `⋯` is toggled; shifts WebView cleanly with zero flicker)
+        let overflow_bar = p.menu_open.then(|| {
+            let mut viewports = row().gap_0p5().p_0p5().rounded_md().bg(rgb(0xf3f3f8));
+            for (vp, label) in [
+                (Viewport::Desktop, "Desktop"),
+                (Viewport::Tablet, "Tablet"),
+                (Viewport::Mobile, "Mobile"),
+            ] {
+                let selected = p.viewport == vp;
+                viewports = viewports.child(
+                    div()
+                        .id(SharedString::from(format!("vp-{label}")))
+                        .cursor_pointer()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(if selected {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0xf3f3f8)
+                        })
+                        .text_color(if selected { rgb(INK) } else { rgb(MUTED) })
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_viewport(vp, window, cx);
+                        })),
+                );
+            }
+            let auto_on = p.auto_reload_enabled();
+            let mut bar = row()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .flex_none()
+                .bg(rgb(0xfafafd))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(viewports)
+                .child(div().flex_1())
+                .child(
+                    Button::new("browser-auto-reload")
                         .small()
                         .ghost()
-                        .when(p.show_pins, |b| b.bg(rgb(PALE)))
-                        .label(format!("Pins ({notes_count})"))
+                        .when(auto_on, |b| b.bg(rgb(PALE)))
+                        .label(if auto_on {
+                            "Auto-reload: On"
+                        } else {
+                            "Auto-reload: Off"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
-                                p.show_pins = !p.show_pins;
-                                p.sync_pins(&this.chats[this.active].design_notes);
+                                let next = !p.auto_reload_enabled();
+                                p.reload = Some(next);
                             }
                             cx.notify();
                         })),
                 )
-            })
-            .child(
-                div()
-                    .id("browser-checks")
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .bg(if p.drawer == Drawer::Checks {
-                        rgb(PALE)
-                    } else {
-                        rgb(0xfafafd)
-                    })
-                    .text_color(if p.drawer == Drawer::Checks {
-                        rgb(ACCENT)
-                    } else {
-                        rgb(INK)
-                    })
-                    .hover(|s| {
-                        s.bg(if p.drawer == Drawer::Checks {
-                            rgb(PALE)
-                        } else {
-                            rgb(0xebebf2)
-                        })
-                    })
-                    .when_some(check_dot, |el, color| {
-                        el.child(div().size(px(6.)).rounded_full().bg(rgb(color)))
-                    })
-                    .child(checks_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &mut this.qa {
-                            p.drawer = if p.drawer == Drawer::Checks {
-                                Drawer::None
-                            } else {
-                                Drawer::Checks
-                            };
-                            p.sync_pins(&this.chats[this.active].design_notes);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("browser-external")
-                    .small()
-                    .ghost()
-                    .label("↗")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_externally(cx);
-                    })),
-            );
-        #[cfg(all(debug_assertions, any(target_os = "macos", target_os = "windows")))]
-        if has_native {
-            utility = utility.child(
-                Button::new("browser-devtools")
-                    .small()
-                    .ghost()
-                    .label("DevTools")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &this.qa {
-                            p.native_open_devtools();
-                        }
-                        cx.notify();
-                        #[cfg(target_os = "macos")]
-                        cx.spawn(async move |this, cx| {
-                            for delay in [80, 250] {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_millis(delay))
-                                    .await;
-                                let _ = this.update(cx, |this, cx| {
-                                    if let Some(p) = &this.qa {
-                                        p.native_detach_devtools();
-                                        cx.notify();
-                                    }
-                                });
+                .child(
+                    Button::new("browser-external")
+                        .small()
+                        .ghost()
+                        .label("Open externally ↗")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.qa {
+                                p.menu_open = false;
                             }
-                        })
-                        .detach();
-                    })),
-            );
-        }
+                            this.open_externally(cx);
+                        })),
+                );
+            #[cfg(all(debug_assertions, any(target_os = "macos", target_os = "windows")))]
+            if has_native {
+                bar = bar.child(
+                    Button::new("browser-devtools")
+                        .small()
+                        .ghost()
+                        .label("DevTools")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.qa {
+                                p.menu_open = false;
+                                p.native_open_devtools();
+                            }
+                            cx.notify();
+                            #[cfg(target_os = "macos")]
+                            cx.spawn(async move |this, cx| {
+                                for delay in [80, 250] {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(delay))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        if let Some(p) = &this.qa {
+                                            p.native_detach_devtools();
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        })),
+                );
+            }
+            bar
+        });
 
         // 4. Assemble main Browser Workspace panel
         let mut panel = column()
@@ -1435,7 +1485,7 @@ impl Desktop {
             .when(overlay, |e| e.absolute().right_0().top_0().occlude())
             .child(tab_bar)
             .child(toolbar)
-            .child(utility);
+            .when_some(overflow_bar, |el, bar| el.child(bar));
 
         // Live agent check banner (when agent is capturing while user stays on live preview)
         if p.drawer != Drawer::Checks

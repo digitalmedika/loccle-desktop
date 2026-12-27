@@ -306,6 +306,7 @@
       if (!comment) return;
       const freshRect = target.getBoundingClientRect();
       const payload = {
+        url: location.href,
         pin_selector: pSelector,
         selector: rSelector,
         tag,
