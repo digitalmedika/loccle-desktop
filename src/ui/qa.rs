@@ -391,6 +391,30 @@ fn track(bounds: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
         .size_full()
 }
 
+fn tool_icon_btn(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    active: bool,
+    disabled: bool,
+) -> Stateful<Div> {
+    let color = if active { ACCENT } else { MUTED };
+    div()
+        .id(id)
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .rounded_md()
+        .when(active, |el| el.bg(rgb(PALE)))
+        .when(disabled, |el| el.opacity(0.35))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(if active { rgb(PALE) } else { rgb(0xf0f0f5) }))
+        })
+        .child(icon(glyph, color, 15.))
+}
+
 impl Desktop {
     pub(super) fn cancel_inspect(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(p) = &mut self.qa {
@@ -1145,24 +1169,17 @@ impl Desktop {
         }
         if total_tabs < 8 {
             tabs = tabs.child(
-                Button::new("browser-add-tab")
-                    .small()
-                    .ghost()
-                    .label("+")
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                tool_icon_btn("browser-add-tab", "plus", false, false).on_click(cx.listener(
+                    move |this, _, window, cx| {
                         this.switch_tab(total_tabs, false, window, cx);
-                    })),
+                    },
+                )),
             );
         }
 
         let notes_count = chat.design_notes.len();
         let checks_count = shots.len();
         let show_checks_pill = checks_count > 0 || self.agent_frame.is_some();
-        let checks_label = if self.agent_frame.is_some() {
-            "Checking…".to_owned()
-        } else {
-            format!("Checks ({checks_count})")
-        };
         let check_dot = if self.agent_frame.is_some() {
             Some(ACCENT)
         } else {
@@ -1184,11 +1201,33 @@ impl Desktop {
             .child(tabs)
             .when(notes_count > 0, |bar| {
                 bar.child(
-                    Button::new("browser-pins-toggle")
-                        .small()
-                        .ghost()
-                        .when(p.show_pins, |b| b.bg(rgb(PALE)))
-                        .label(format!("Pins ({notes_count})"))
+                    row()
+                        .id("browser-pins-toggle")
+                        .cursor_pointer()
+                        .h(px(26.))
+                        .px_1p5()
+                        .gap_1()
+                        .rounded_md()
+                        .bg(if p.show_pins {
+                            rgb(PALE)
+                        } else {
+                            rgb(0xfafafd)
+                        })
+                        .hover(|s| {
+                            s.bg(if p.show_pins {
+                                rgb(PALE)
+                            } else {
+                                rgb(0xebebf2)
+                            })
+                        })
+                        .child(icon("pin", if p.show_pins { ACCENT } else { MUTED }, 14.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if p.show_pins { rgb(ACCENT) } else { rgb(MUTED) })
+                                .child(notes_count.to_string()),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
                                 p.show_pins = !p.show_pins;
@@ -1200,25 +1239,17 @@ impl Desktop {
             })
             .when(show_checks_pill, |bar| {
                 bar.child(
-                    div()
+                    row()
                         .id("browser-checks")
                         .cursor_pointer()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .text_xs()
-                        .flex()
-                        .items_center()
+                        .h(px(26.))
+                        .px_1p5()
                         .gap_1()
+                        .rounded_md()
                         .bg(if p.drawer == Drawer::Checks {
                             rgb(PALE)
                         } else {
                             rgb(0xfafafd)
-                        })
-                        .text_color(if p.drawer == Drawer::Checks {
-                            rgb(ACCENT)
-                        } else {
-                            rgb(INK)
                         })
                         .hover(|s| {
                             s.bg(if p.drawer == Drawer::Checks {
@@ -1227,10 +1258,18 @@ impl Desktop {
                                 rgb(0xebebf2)
                             })
                         })
+                        .child(icon(
+                            "scan-eye",
+                            if p.drawer == Drawer::Checks {
+                                ACCENT
+                            } else {
+                                MUTED
+                            },
+                            15.,
+                        ))
                         .when_some(check_dot, |el, color| {
                             el.child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                         })
-                        .child(checks_label)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
                                 p.drawer = if p.drawer == Drawer::Checks {
@@ -1245,155 +1284,142 @@ impl Desktop {
                 )
             })
             .child(
-                div()
-                    .id("browser-close-workspace")
-                    .cursor_pointer()
-                    .p_1()
-                    .rounded_md()
-                    .hover(|s| s.bg(rgb(0xebebf2)))
-                    .child(icon("x", MUTED, 14.))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                tool_icon_btn("browser-close-workspace", "x", false, false).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.close_browser_workspace(cx);
                         cx.notify();
-                    })),
+                    },
+                )),
             );
 
-        // 2. Unified Browser Toolbar (Navigation + Address Bar + Viewport + Inspect + Overflow)
+        // 2. Unified Icon-Only Browser Toolbar (Back, Forward, Reload, Address, Viewport, Inspect, More)
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let has_native = p.has_native();
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let has_native = false;
         let has_page = p.has_active_page();
-        let (vp_label, next_vp) = match p.viewport {
-            Viewport::Desktop => ("Desktop", Viewport::Tablet),
-            Viewport::Tablet => ("Tablet", Viewport::Mobile),
-            Viewport::Mobile => ("Mobile", Viewport::Desktop),
+        let can_reload = has_page || !p.address.read(cx).value().trim().is_empty();
+        let (vp_icon, next_vp) = match p.viewport {
+            Viewport::Desktop => ("monitor", Viewport::Tablet),
+            Viewport::Tablet => ("tablet", Viewport::Mobile),
+            Viewport::Mobile => ("smartphone", Viewport::Desktop),
         };
 
-        let toolbar = row()
-            .gap_1()
-            .px_2()
-            .py_1p5()
-            .flex_none()
-            .bg(white())
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                Button::new("browser-back")
-                    .ghost()
-                    .small()
-                    .label("←")
-                    .disabled(!has_native)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        if let Some(p) = &mut this.qa {
-                            p.native_go_back();
-                            cx.notify();
-                        }
-                        let _ = (this, cx);
-                    })),
-            )
-            .child(
-                Button::new("browser-forward")
-                    .ghost()
-                    .small()
-                    .label("→")
-                    .disabled(!has_native)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        if let Some(p) = &mut this.qa {
-                            p.native_go_forward();
-                            cx.notify();
-                        }
-                        let _ = (this, cx);
-                    })),
-            )
-            .child(
-                Button::new("browser-reload")
-                    .ghost()
-                    .small()
-                    .label("↻")
-                    .disabled(!has_page && p.address.read(cx).value().trim().is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.reload_active(window, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&p.address).aria_label("Local URL or project HTML"))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" {
-                            this.open_preview_target(window, cx);
-                            cx.stop_propagation();
-                        }
-                    })),
-            )
-            .child(
-                Button::new("browser-viewport-cycle")
-                    .small()
-                    .ghost()
-                    .when(p.viewport != Viewport::Desktop, |b| b.bg(rgb(PALE)))
-                    .label(vp_label)
+        let toolbar =
+            row()
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .flex_none()
+                .bg(white())
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(
+                    tool_icon_btn("browser-back", "arrow-left", false, !has_native).when(
+                        has_native,
+                        |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                                if let Some(p) = &mut this.qa {
+                                    p.native_go_back();
+                                    cx.notify();
+                                }
+                                let _ = (this, cx);
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    tool_icon_btn("browser-forward", "arrow-right", false, !has_native).when(
+                        has_native,
+                        |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                                if let Some(p) = &mut this.qa {
+                                    p.native_go_forward();
+                                    cx.notify();
+                                }
+                                let _ = (this, cx);
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    tool_icon_btn("browser-reload", "rotate-cw", false, !can_reload).when(
+                        can_reload,
+                        |el| {
+                            el.on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_active(window, cx);
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&p.address).aria_label("Local URL or project HTML"))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "enter" {
+                                this.open_preview_target(window, cx);
+                                cx.stop_propagation();
+                            }
+                        })),
+                )
+                .child(
+                    tool_icon_btn(
+                        "browser-viewport-cycle",
+                        vp_icon,
+                        p.viewport != Viewport::Desktop,
+                        false,
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_viewport(next_vp, window, cx);
                     })),
-            )
-            .child(
-                Button::new("browser-inspect")
-                    .small()
-                    .ghost()
-                    .disabled(!has_page)
-                    .when(p.mark, |b| b.bg(rgb(PALE)))
-                    .label(if p.mark { "Picking…" } else { "Inspect" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_inspect(cx);
-                    })),
-            )
-            .child(
-                Button::new("browser-more")
-                    .small()
-                    .ghost()
-                    .when(p.menu_open, |b| b.bg(rgb(PALE)))
-                    .label("⋯")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &mut this.qa {
-                            p.menu_open = !p.menu_open;
-                        }
-                        cx.notify();
-                    })),
-            );
+                )
+                .child(
+                    tool_icon_btn("browser-inspect", "mouse-pointer-click", p.mark, !has_page)
+                        .when(has_page, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_inspect(cx);
+                            }))
+                        }),
+                )
+                .child(
+                    tool_icon_btn("browser-more", "ellipsis", p.menu_open, false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.qa {
+                                p.menu_open = !p.menu_open;
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                );
 
-        // 3. Optional slim overflow strip (only visible when `⋯` is toggled; shifts WebView cleanly with zero flicker)
+        // 3. Optional slim icon-only overflow strip (shifts WebView cleanly with zero flicker)
         let overflow_bar = p.menu_open.then(|| {
             let mut viewports = row().gap_0p5().p_0p5().rounded_md().bg(rgb(0xf3f3f8));
-            for (vp, label) in [
-                (Viewport::Desktop, "Desktop"),
-                (Viewport::Tablet, "Tablet"),
-                (Viewport::Mobile, "Mobile"),
+            for (vp, id, glyph) in [
+                (Viewport::Desktop, "vp-desktop", "monitor"),
+                (Viewport::Tablet, "vp-tablet", "tablet"),
+                (Viewport::Mobile, "vp-mobile", "smartphone"),
             ] {
                 let selected = p.viewport == vp;
                 viewports = viewports.child(
                     div()
-                        .id(SharedString::from(format!("vp-{label}")))
+                        .id(id)
                         .cursor_pointer()
-                        .px_2()
-                        .py_0p5()
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded_sm()
-                        .text_xs()
                         .bg(if selected {
                             rgb(0xffffff)
                         } else {
                             rgb(0xf3f3f8)
                         })
-                        .text_color(if selected { rgb(INK) } else { rgb(MUTED) })
-                        .font_weight(if selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .child(label)
+                        .child(icon(glyph, if selected { ACCENT } else { MUTED }, 14.))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.set_viewport(vp, window, cx);
                         })),
@@ -1411,43 +1437,31 @@ impl Desktop {
                 .child(viewports)
                 .child(div().flex_1())
                 .child(
-                    Button::new("browser-auto-reload")
-                        .small()
-                        .ghost()
-                        .when(auto_on, |b| b.bg(rgb(PALE)))
-                        .label(if auto_on {
-                            "Auto-reload: On"
-                        } else {
-                            "Auto-reload: Off"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    tool_icon_btn("browser-auto-reload", "refresh-cw", auto_on, false).on_click(
+                        cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
                                 let next = !p.auto_reload_enabled();
                                 p.reload = Some(next);
                             }
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 )
                 .child(
-                    Button::new("browser-external")
-                        .small()
-                        .ghost()
-                        .label("Open externally ↗")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    tool_icon_btn("browser-external", "external-link", false, false).on_click(
+                        cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
                                 p.menu_open = false;
                             }
                             this.open_externally(cx);
-                        })),
+                        }),
+                    ),
                 );
             #[cfg(all(debug_assertions, any(target_os = "macos", target_os = "windows")))]
             if has_native {
                 bar = bar.child(
-                    Button::new("browser-devtools")
-                        .small()
-                        .ghost()
-                        .label("DevTools")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    tool_icon_btn("browser-devtools", "code-xml", false, false).on_click(
+                        cx.listener(|this, _, _, cx| {
                             if let Some(p) = &mut this.qa {
                                 p.menu_open = false;
                                 p.native_open_devtools();
@@ -1468,7 +1482,8 @@ impl Desktop {
                                 }
                             })
                             .detach();
-                        })),
+                        }),
+                    ),
                 );
             }
             bar
